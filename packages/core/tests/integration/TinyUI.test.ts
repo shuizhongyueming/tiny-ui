@@ -114,4 +114,48 @@ describe('TinyUI Integration', () => {
     // 但因为Graphics有自己的边界计算，实际值可能不同
     expect(childGlobalX).toBeGreaterThan(0);
   });
+
+  it('manualRenderSettleFrames 只补手动渲染，不跑 tick', async () => {
+    const canvasId = createCanvas(800, 600);
+    const canvas = document.getElementById(canvasId) as HTMLCanvasElement;
+    const TinyUIClass = (window as any).TinyUI;
+    const tinyUI = new TinyUIClass(canvas, {}, 'webgl', {
+      manageCanvasSize: false,
+      manualRenderSettleFrames: 2,
+    }) as TinyUI;
+
+    let ticks = 0;
+    tinyUI.addTick(() => { ticks += 1; });
+    const draw = (tinyUI as any)._drawCompletedScene.bind(tinyUI);
+    let settles = 0;
+    (tinyUI as any)._manualRenderSettle = {
+      request() { settles += 1; },
+      cancel() {},
+    };
+
+    tinyUI.render();
+    expect(settles).toBe(1);
+    expect(ticks).toBe(1);
+
+    draw();
+    expect(ticks).toBe(1);
+    expect(settles).toBe(1);
+  });
+
+  it('autoRender 开启后取消补绘请求', async () => {
+    const canvasId = createCanvas(800, 600);
+    const canvas = document.getElementById(canvasId) as HTMLCanvasElement;
+    const TinyUIClass = (window as any).TinyUI;
+    const tinyUI = new TinyUIClass(canvas) as TinyUI;
+
+    let cancels = 0;
+    (tinyUI as any)._manualRenderSettle = {
+      request() {},
+      cancel() { cancels += 1; },
+    };
+
+    tinyUI.setAutoRender(true);
+    expect(cancels).toBe(1);
+    tinyUI.setAutoRender(false);
+  });
 });

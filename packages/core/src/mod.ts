@@ -12,6 +12,7 @@ export * from "./utils/TextureManager";
 export * from "./utils/UIEvent";
 export * from "./utils/hitArea";
 export * from "./utils/layout";
+export * from "./utils/renderSettle";
 
 import TinyUI from "./TinyUI";
 export { TinyUI };

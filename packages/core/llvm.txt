@@ -107,6 +107,7 @@ tinyUI.createBitmapFromUrl('img.png').then(bitmap => {
 | Math | `Matrix` | 2D 变换矩阵 | - |
 | Resource | `TextureManager`, `ShaderManager` | 资源管理（高级） | - |
 | Hit Area | `HitPadding`, `expandHitRect`, `hitSlopFor` | 命中区外扩工具 | minimal |
+| Render Settle | `createManualRenderSettle` | 手动渲染后的有限补帧调度 | - |
 | GL State | `GLState*`, `StatePreservationStrategy` | WebGL 状态管理 | complex |
 | BBCode | `BBCodeParser`, `BBCodeTypes` | 富文本解析（高级） | - |
 
@@ -155,6 +156,9 @@ class TinyUI {
 1. DPR 自动处理：`canvas.width = clientWidth * devicePixelRatio`
 2. `stageWidth/Height` 返回物理像素
 3. `render()` 会清空画布；`patchRender()` 不清空，用于叠加渲染
+4. `manualRenderSettleFrames` 默认 0。只在手动 `render()` 后、且 `autoRender` 关闭时补画；
+   补绘跳过 tick 与 GL 任务，只重复当前场景。宿主需要连续多帧才能稳定最新画面时，
+   给独占最终帧的实例显式设置该值（vivo 实测 12 帧）。
 
 **常见坑**：
 - WebGL 上下文创建失败会抛出 `Error("WebGL not supported")`

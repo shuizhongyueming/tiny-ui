@@ -16,6 +16,7 @@ import {
 } from "./utils/TextureManager";
 import { GLState } from "./utils/GLState";
 import { layoutRow, layoutColumn } from "./utils/layout";
+import { createManualRenderSettle, type ManualRenderSettle } from "./utils/renderSettle";
 
 type CachedGeometry = {
   position: WebGLBuffer;
@@ -109,6 +110,13 @@ interface TinyUIOption {
    * 引擎自己管理 pixelRatio（如自适应质量），TinyUI 再改一次会让两者分辨率脱节。
    */
   manageCanvasSize?: boolean;
+  /**
+   * 手动 render 结束后，额外重画同一完成画面的帧数。默认 0（关闭）。
+   * 只对独占最终帧、关闭 autoRender 的实例开启。某些宿主在停止写画布后会
+   * 交替呈现多个旧缓冲，需要连续写满交换链才能稳定。补绘不执行 tick 或
+   * 资源任务，只重复最后一次完整渲染。
+   */
+  manualRenderSettleFrames?: number;
 }
 
 
@@ -202,6 +210,7 @@ class TinyUI {
   private _autoRender: boolean = false;
   private _isTickLoopRunning: boolean = false;
   private _rafId: number | null = null;
+  private _manualRenderSettle: ManualRenderSettle | null = null;
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -277,6 +286,16 @@ class TinyUI {
 
     // 设置视口尺寸
     this.updateViewport();
+
+    const settleFrames = option.manualRenderSettleFrames ?? 0;
+    if (settleFrames > 0) {
+      this._manualRenderSettle = createManualRenderSettle({
+        frames: settleFrames,
+        draw: () => this._drawCompletedScene(),
+        requestFrame: (callback) => requestAnimationFrame(callback),
+        cancelFrame: (id) => cancelAnimationFrame(id as number),
+      });
+    }
   }
 
   private updateViewport(patch = false) {
@@ -469,13 +488,15 @@ class TinyUI {
     );
   }
 
-  private withManagedGLState(renderFn: () => void) {
+  private withManagedGLState(renderFn: () => void, runTasks: boolean = true) {
     const attribSnapshot = this.snapshotAttribs(this.getManagedAttribIndices());
 
     this.stashGLState();
     try {
-      this._executeTicks();
-      this._flushGLTasks();
+      if (runTasks) {
+        this._executeTicks();
+        this._flushGLTasks();
+      }
       renderFn();
     } finally {
       this.restoreGLState();
@@ -520,32 +541,52 @@ class TinyUI {
 
     this._glSafeDepth++;
     try {
-      const gl = this.gl;
-
       this.withManagedGLState(() => {
-        if (!patch) {
-          // 检查 alpha 通道是否启用
-          const attrs = gl.getContextAttributes();
-          if (attrs && attrs.alpha) {
-            // 只有在 alpha 启用时才清除为透明
-            gl.clearColor(0, 0, 0, 0);
-            gl.clear(gl.COLOR_BUFFER_BIT);
-          }
-          // 如果 alpha 为 false，不清除，直接覆盖渲染
-        }
-
-        this.applyRenderState();
-
-        // 重置当前变换矩阵
-        this.currentMatrix = new Matrix();
-
-        // 渲染整个场景树
-        this._renderTree(this.root);
-        this._disposeTextRenderWarmup();
+        this._drawScene(patch);
       });
     } finally {
       this._glSafeDepth--;
     }
+
+    if (!patch && !this._autoRender) {
+      this._manualRenderSettle?.request();
+    }
+  }
+
+  /** 只重画最后一次完成画面；不执行 tick、GL 任务或业务回调。 */
+  private _drawCompletedScene() {
+    this.updateViewport(true);
+    this._glSafeDepth++;
+    try {
+      this.withManagedGLState(() => {
+        this._drawScene(false);
+      }, false);
+    } finally {
+      this._glSafeDepth--;
+    }
+  }
+
+  private _drawScene(patch: boolean) {
+    const gl = this.gl;
+    if (!patch) {
+      // 检查 alpha 通道是否启用
+      const attrs = gl.getContextAttributes();
+      if (attrs && attrs.alpha) {
+        // 只有在 alpha 启用时才清除为透明
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+      }
+      // 如果 alpha 为 false，不清除，直接覆盖渲染
+    }
+
+    this.applyRenderState();
+
+    // 重置当前变换矩阵
+    this.currentMatrix = new Matrix();
+
+    // 渲染整个场景树
+    this._renderTree(this.root);
+    this._disposeTextRenderWarmup();
   }
 
   private stashGLState() {
@@ -1041,6 +1082,8 @@ class TinyUI {
   destroy() {
     const gl = this.gl;
 
+    this._manualRenderSettle?.cancel();
+    this._manualRenderSettle = null;
     this._glSafeDepth++;
     try {
       // 先冲掉销毁前排队的 GL 任务（共享 canvas 时其他方可能排了上传/删除）
@@ -1152,6 +1195,8 @@ class TinyUI {
   setAutoRender(value: boolean): void {
     this._autoRender = value;
     if (value) {
+      // 自动循环独占帧后，补绘会与每帧 render 叠加。
+      this._manualRenderSettle?.cancel();
       this._startTickLoop();
     } else {
       this._stopTickLoop();
