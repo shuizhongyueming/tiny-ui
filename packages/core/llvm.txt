@@ -156,9 +156,11 @@ class TinyUI {
 1. DPR 自动处理：`canvas.width = clientWidth * devicePixelRatio`
 2. `stageWidth/Height` 返回物理像素
 3. `render()` 会清空画布；`patchRender()` 不清空，用于叠加渲染
-4. `manualRenderSettleFrames` 默认 0。只在手动 `render()` 后、且 `autoRender` 关闭时补画；
-   补绘跳过 tick 与 GL 任务，只重复当前场景。宿主需要连续多帧才能稳定最新画面时，
-   给独占最终帧的实例显式设置该值（vivo 实测 12 帧）。
+4. `manualRenderSettleFrames` 默认 0，只作为 `settleManualRender()` 的默认帧数。
+   补绘跳过 tick 与 GL 任务，只重复当前场景；新的 `render()` 会取消未完成的补绘。
+   页面交接、打开或关闭全屏层后显式调用 `settleManualRender()`；滚动和动画不要调用。
+   宿主需要连续多帧才能稳定最新画面时，给独占最终帧且关闭 `autoRender` 的实例设置该值
+   （vivo 实测 12 帧）。
 
 **常见坑**：
 - WebGL 上下文创建失败会抛出 `Error("WebGL not supported")`

@@ -111,8 +111,8 @@ interface TinyUIOption {
    */
   manageCanvasSize?: boolean;
   /**
-   * 手动 render 结束后，额外重画同一完成画面的帧数。默认 0（关闭）。
-   * 只对独占最终帧、关闭 autoRender 的实例开启。某些宿主在停止写画布后会
+   * `settleManualRender()` 默认补画的帧数。默认 0（关闭）。
+   * 只对独占最终帧、关闭 autoRender 的实例设置。某些宿主在停止写画布后会
    * 交替呈现多个旧缓冲，需要连续写满交换链才能稳定。补绘不执行 tick 或
    * 资源任务，只重复最后一次完整渲染。
    */
@@ -211,6 +211,7 @@ class TinyUI {
   private _isTickLoopRunning: boolean = false;
   private _rafId: number | null = null;
   private _manualRenderSettle: ManualRenderSettle | null = null;
+  private _manualRenderSettleFrames = 0;
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -288,9 +289,9 @@ class TinyUI {
     this.updateViewport();
 
     const settleFrames = option.manualRenderSettleFrames ?? 0;
-    if (settleFrames > 0) {
+    this._manualRenderSettleFrames = Number.isFinite(settleFrames) ? Math.max(0, Math.floor(settleFrames)) : 0;
+    if (this._manualRenderSettleFrames > 0) {
       this._manualRenderSettle = createManualRenderSettle({
-        frames: settleFrames,
         draw: () => this._drawCompletedScene(),
         requestFrame: (callback) => requestAnimationFrame(callback),
         cancelFrame: (id) => cancelAnimationFrame(id as number),
@@ -537,6 +538,8 @@ class TinyUI {
   }
 
   render(patch: boolean = false) {
+    // 新的手动渲染说明场景已变化；旧的补绘预算立即失效，避免把上一屏再画一遍。
+    this._manualRenderSettle?.cancel();
     this.updateViewport(patch);
 
     this._glSafeDepth++;
@@ -547,10 +550,19 @@ class TinyUI {
     } finally {
       this._glSafeDepth--;
     }
+  }
 
-    if (!patch && !this._autoRender) {
-      this._manualRenderSettle?.request();
-    }
+  /**
+   * 请求在当前画面之后补齐 `manualRenderSettleFrames` 帧。
+   * 页面交接、打开或关闭全屏层后调用；滚动、动画和逐笔绘制不需要调用，
+   * 它们本身每帧都会 render，新的 render 会取消未完成的补绘。
+   */
+  settleManualRender(frames: number = this._manualRenderSettleFrames): boolean {
+    if (!this._manualRenderSettle || this._autoRender) return false;
+    const count = Number.isFinite(frames) ? Math.floor(frames) : 0;
+    if (count <= 0) return false;
+    this._manualRenderSettle.request(count);
+    return true;
   }
 
   /** 只重画最后一次完成画面；不执行 tick、GL 任务或业务回调。 */
