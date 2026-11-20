@@ -111,10 +111,10 @@ interface TinyUIOption {
    */
   manageCanvasSize?: boolean;
   /**
-   * `settleManualRender()` 默认补画的帧数。默认 0（关闭）。
+   * 手动渲染停止后额外重画的帧数。默认 0（关闭）。
    * 只对独占最终帧、关闭 autoRender 的实例设置。某些宿主在停止写画布后会
-   * 交替呈现多个旧缓冲，需要连续写满交换链才能稳定。补绘不执行 tick 或
-   * 资源任务，只重复最后一次完整渲染。
+   * 交替呈现多个旧缓冲，需要连续写满交换链才能稳定。核心会自动等待一个
+   * 空闲宿主帧，再补画同一场景；补绘不执行 tick 或资源任务。
    */
   manualRenderSettleFrames?: number;
 }
@@ -538,8 +538,6 @@ class TinyUI {
   }
 
   render(patch: boolean = false) {
-    // 新的手动渲染说明场景已变化；旧的补绘预算立即失效，避免把上一屏再画一遍。
-    this._manualRenderSettle?.cancel();
     this.updateViewport(patch);
 
     this._glSafeDepth++;
@@ -550,19 +548,10 @@ class TinyUI {
     } finally {
       this._glSafeDepth--;
     }
-  }
 
-  /**
-   * 请求在当前画面之后补齐 `manualRenderSettleFrames` 帧。
-   * 页面交接、打开或关闭全屏层后调用；滚动、动画和逐笔绘制不需要调用，
-   * 它们本身每帧都会 render，新的 render 会取消未完成的补绘。
-   */
-  settleManualRender(frames: number = this._manualRenderSettleFrames): boolean {
-    if (!this._manualRenderSettle || this._autoRender) return false;
-    const count = Number.isFinite(frames) ? Math.floor(frames) : 0;
-    if (count <= 0) return false;
-    this._manualRenderSettle.request(count);
-    return true;
+    // 每次手动渲染都重新计时。连续渲染期间只排队、不补画；画面停止变化后
+    // 才由调度器写满交换链。页面不需要知道自己的动画何时结束。
+    if (!patch && !this._autoRender) this._manualRenderSettle?.request(this._manualRenderSettleFrames);
   }
 
   /** 只重画最后一次完成画面；不执行 tick、GL 任务或业务回调。 */

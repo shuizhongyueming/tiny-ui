@@ -4,6 +4,9 @@
  * 某些宿主（已在 vivo 快游戏验证）在停止写入 WebGL 画布后会继续交替呈现
  * 多个旧缓冲。只写一帧时，旧画面仍会在后续合成中回来；连续写满交换链后
  * 才稳定。这里只负责调度，不执行任何业务 tick，也不修改场景树。
+ *
+ * 每次 request 都重新计时。只有完整让出一个没有任何手动渲染的宿主帧后才
+ * 开始补画，所以滚动、拖动和过渡动画不会被放大成双倍绘制。
  */
 export interface ManualRenderSettleOptions {
   /** 每次补绘只重画当前已完成场景，不能再次触发 request()。 */
@@ -14,7 +17,7 @@ export interface ManualRenderSettleOptions {
 }
 
 export interface ManualRenderSettle {
-  /** 开始一组补绘；已有未完成组时替换预算，不叠加 RAF。 */
+  /** 画面已更新；从下一个空闲宿主帧开始补画指定帧数。 */
   request(frames: number): void;
   cancel(): void;
 }
@@ -23,6 +26,7 @@ export function createManualRenderSettle(options: ManualRenderSettleOptions): Ma
   let remaining = 0;
   let frameId: unknown = null;
   let generation = 0;
+  let armed = false;
 
   const cancelPending = () => {
     if (frameId === null) return;
@@ -38,6 +42,7 @@ export function createManualRenderSettle(options: ManualRenderSettleOptions): Ma
 
   const stop = () => {
     remaining = 0;
+    armed = false;
     generation += 1;
     cancelPending();
   };
@@ -47,6 +52,14 @@ export function createManualRenderSettle(options: ManualRenderSettleOptions): Ma
     if (remaining <= 0) return;
     if (token !== generation) {
       // 旧组刚被新请求替换：丢弃本次绘制，但继续为当前组排帧。
+      armed = false;
+      schedule();
+      return;
+    }
+
+    // 先让出一个宿主帧，确认手动渲染真的停止，再开始补画。
+    if (!armed) {
+      armed = true;
       schedule();
       return;
     }
@@ -68,6 +81,7 @@ export function createManualRenderSettle(options: ManualRenderSettleOptions): Ma
       const count = Number.isFinite(frames) ? Math.floor(frames) : 0;
       if (count <= 0) return;
       remaining = count;
+      armed = false;
       generation += 1;
       if (frameId === null) schedule();
     },

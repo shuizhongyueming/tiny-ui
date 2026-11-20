@@ -40,10 +40,13 @@ describe("createManualRenderSettle", () => {
     h.settle.request(3);
     expect(h.queue).toHaveLength(1);
 
+    // 第一个宿主帧只确认渲染已停止。
     h.flush();
-    expect(h.draw).toHaveBeenCalledTimes(1);
+    expect(h.draw).not.toHaveBeenCalled();
     expect(h.queue).toHaveLength(1);
 
+    h.flush();
+    expect(h.draw).toHaveBeenCalledTimes(1);
     h.flush();
     h.flush();
     expect(h.draw).toHaveBeenCalledTimes(3);
@@ -60,7 +63,8 @@ describe("createManualRenderSettle", () => {
     h.flush();
     h.flush();
     h.flush();
-    expect(h.draw).toHaveBeenCalledTimes(3);
+    h.flush();
+    expect(h.draw).toHaveBeenCalledTimes(2);
     expect(h.queue).toHaveLength(0);
   });
 
@@ -74,6 +78,7 @@ describe("createManualRenderSettle", () => {
     expect(h.draw).not.toHaveBeenCalled();
 
     h.settle.request(2);
+    h.flush();
     h.flush();
     expect(h.draw).toHaveBeenCalledTimes(1);
   });
@@ -94,6 +99,7 @@ describe("createManualRenderSettle", () => {
     });
 
     settle.request(4);
+    queue.shift()?.();
     queue.shift()?.();
     expect(queue).toHaveLength(0);
     expect(draw).toHaveBeenCalledTimes(1);

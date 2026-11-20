@@ -115,7 +115,7 @@ describe('TinyUI Integration', () => {
     expect(childGlobalX).toBeGreaterThan(0);
   });
 
-  it('settleManualRender 只补手动渲染，不跑 tick', async () => {
+  it('手动渲染自动补帧，不跑 tick', async () => {
     const canvasId = createCanvas(800, 600);
     const canvas = document.getElementById(canvasId) as HTMLCanvasElement;
     const TinyUIClass = (window as any).TinyUI;
@@ -127,19 +127,16 @@ describe('TinyUI Integration', () => {
     let ticks = 0;
     tinyUI.addTick(() => { ticks += 1; });
     const draw = (tinyUI as any)._drawCompletedScene.bind(tinyUI);
-    const request = (tinyUI as any)._manualRenderSettle.request.bind((tinyUI as any)._manualRenderSettle);
     let requests = 0;
     (tinyUI as any)._manualRenderSettle = {
-      request(frames: number) { requests += 1; request(frames); },
+      request() { requests += 1; },
       cancel() {},
     };
 
     tinyUI.render();
     expect(ticks).toBe(1);
-    expect(requests).toBe(0);
-
-    expect(tinyUI.settleManualRender()).toBe(true);
     expect(requests).toBe(1);
+
     draw();
     expect(ticks).toBe(1);
   });
