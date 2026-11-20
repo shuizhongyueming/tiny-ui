@@ -83,6 +83,27 @@ describe("createManualRenderSettle", () => {
     expect(h.draw).toHaveBeenCalledTimes(1);
   });
 
+  it("取消后旧回调不能干扰新链", () => {
+    const h = harness();
+    h.settle.request(3);
+    const oldFrame = h.queue.shift()!;
+    h.settle.cancel();
+    h.settle.request(2);
+    expect(h.queue).toHaveLength(1);
+
+    // 模拟宿主没有真正取消旧 RAF，手工触发旧回调。
+    oldFrame.callback();
+    expect(h.queue).toHaveLength(1);
+    expect(h.draw).not.toHaveBeenCalled();
+
+    h.flush();
+    expect(h.draw).not.toHaveBeenCalled();
+    h.flush();
+    h.flush();
+    expect(h.draw).toHaveBeenCalledTimes(2);
+    expect(h.queue).toHaveLength(0);
+  });
+
   it("绘制异常立即停止并上报", () => {
     const onError = vi.fn();
     const draw = vi.fn(() => {

@@ -25,6 +25,7 @@ export interface ManualRenderSettle {
 export function createManualRenderSettle(options: ManualRenderSettleOptions): ManualRenderSettle {
   let remaining = 0;
   let frameId: unknown = null;
+  let frameToken: number | null = null;
   let generation = 0;
   let armed = false;
 
@@ -32,11 +33,13 @@ export function createManualRenderSettle(options: ManualRenderSettleOptions): Ma
     if (frameId === null) return;
     const id = frameId;
     frameId = null;
+    frameToken = null;
     options.cancelFrame?.(id);
   };
 
   const schedule = () => {
     const token = generation;
+    frameToken = token;
     frameId = options.requestFrame(() => run(token));
   };
 
@@ -48,7 +51,11 @@ export function createManualRenderSettle(options: ManualRenderSettleOptions): Ma
   };
 
   const run = (token: number) => {
+    // 宿主可能仍执行已取消的旧回调。旧回调不得清除新链的句柄，
+    // 也不能替新链续排；只有当前 pending 回调才能推进调度器。
+    if (token !== frameToken) return;
     frameId = null;
+    frameToken = null;
     if (remaining <= 0) return;
     if (token !== generation) {
       // 旧组刚被新请求替换：丢弃本次绘制，但继续为当前组排帧。
