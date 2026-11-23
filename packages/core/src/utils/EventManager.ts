@@ -44,7 +44,12 @@ export class EventManager {
 
   // 记录被拦截的 touch 事件
   private touchEventRecords: Map<EventName, TouchRecord> = new Map();
-  // 时间窗口（毫秒）
+  /** 最近一次被 UI 消费的 touchend/touchcancel 时间：长按后的补发事件以它为准。 */
+  private lastHandledTouchEndAt = 0;
+  /**
+   * 时间窗口（毫秒）。没有 sourceCapabilities 可用时，靠它判断补发的
+   * mouse 是否属于刚结束的触摸手势。
+   */
   private readonly TIME_WINDOW_MS: number = 300;
 
   constructor(app: TinyUI, options: EventManagerOptions = {}) {
@@ -187,45 +192,79 @@ export class EventManager {
       // 分发完成后按事件聚合记录：被拦截或有任一触点被消费都要记 ——
       // 对应名字的合成 mouse 事件（浏览器兼容层派发）据此跳过或补拦。
       if (stoppedTypes.length > 0 || anyHandled) {
+        const time = Date.now();
         this.touchEventRecords.set(eventName, {
           stopTypes: stoppedTypes,
-          time: Date.now(),
+          time,
           handled: anyHandled,
         });
+        // touchend 被消费后浏览器会紧跟补发一套 mouse 事件，记下来供
+        // mousedown/mouseup 的抑制判断使用（touchstart 那条记录此时已过期）。
+        if (
+          anyHandled &&
+          (eventName === "touchend" || eventName === "touchcancel")
+        ) {
+          this.lastHandledTouchEndAt = time;
+        }
       }
     };
   }
 
   private createMouseListener(eventName: EventName): EventListener {
     return (event: Event) => {
+      const source = (event as MouseEvent & {
+        sourceCapabilities?: { firesTouchEvents?: boolean };
+      }).sourceCapabilities;
+
+      // 浏览器明确标注「由触摸补发」的兼容 mouse 事件直接丢弃，不进入 UI 树。
+      // 这类事件的到达时刻由浏览器决定（长按抬手、主线程繁忙都会推迟），
+      // 按触摸记录的时间窗判断会漏掉，节点上的 touch/mouse 双监听就会各触发
+      // 一次：先切页、再在重建后的节点上重新捕获指针，指针残留到下一次点击，
+      // 表现为「要点两次才生效」。
+      if (source && source.firesTouchEvents === true) return;
+
+      // 只有浏览器明确标注为真鼠标时才绕过手势去重：混合设备上触摸后立刻
+      // 用鼠标点击必须照常生效。
+      if (source && source.firesTouchEvents === false) {
+        this.processMouseEvent(eventName, event);
+        return;
+      }
+
+      // 拿不到 sourceCapabilities 的平台上，用 touchend 的时间兜住长按：
+      // 补发的按下/抬起紧跟抬手，而 touchstart 那条记录早已过期。
+      if (
+        (eventName === "mousedown" || eventName === "mouseup") &&
+        Date.now() - this.lastHandledTouchEndAt <= this.TIME_WINDOW_MS
+      ) {
+        return;
+      }
+
       // 查找对应的 touch 事件记录
       const touchEventName = MOUSE_TO_TOUCH_MAP[eventName];
       const record = this.touchEventRecords.get(touchEventName);
-
-      if (record) {
-        // 先清理记录，避免潜在问题
-        this.touchEventRecords.delete(touchEventName);
-        // 检查时间窗口
-        const timeDiff = Date.now() - record.time;
-        if (timeDiff <= this.TIME_WINDOW_MS) {
-          // 触摸已被 UI 消费 —— 合成 mouse 是同一手势的重复，整条跳过，
-          // 否则 pressable 会把它当一次独立的桌面点击再触发一遍回调。
-          if (record.handled) return;
-          // 在有效期内，执行同样的 stop 操作
-          for (const stopType of record.stopTypes) {
-            if (stopType === "stopImmediatePropagation") {
-              event.stopImmediatePropagation();
-            } else if (stopType === "stopPropagation") {
-              event.stopPropagation();
-            }
-          }
-        } else {
-          // 过期，继续处理 mouse 事件
-          this.processMouseEvent(eventName, event);
-        }
-      } else {
+      if (!record) {
         // 没有记录，正常处理 mouse 事件
         this.processMouseEvent(eventName, event);
+        return;
+      }
+      // 先清理记录，避免潜在问题
+      this.touchEventRecords.delete(touchEventName);
+
+      const timeDiff = Date.now() - record.time;
+      if (timeDiff > this.TIME_WINDOW_MS) {
+        // 过期，继续处理 mouse 事件
+        this.processMouseEvent(eventName, event);
+        return;
+      }
+      // 触摸已被 UI 消费 —— 合成 mouse 是同一手势的重复，整条跳过。
+      if (record.handled) return;
+      // 只拦不消费的触摸：按同样方式拦住这条 mouse。
+      for (const stopType of record.stopTypes) {
+        if (stopType === "stopImmediatePropagation") {
+          event.stopImmediatePropagation();
+        } else if (stopType === "stopPropagation") {
+          event.stopPropagation();
+        }
       }
     };
   }

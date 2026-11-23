@@ -24,10 +24,16 @@ class FakeTouchEvent {
   stopImmediatePropagation() {}
 }
 class FakeMouseEvent {
+  sourceCapabilities?: { firesTouchEvents?: boolean };
   constructor(
     public clientX: number,
     public clientY: number,
-  ) {}
+    firesTouchEvents?: boolean,
+  ) {
+    if (firesTouchEvents !== undefined) {
+      this.sourceCapabilities = { firesTouchEvents };
+    }
+  }
   stopPropagation() {}
   stopImmediatePropagation() {}
 }
@@ -52,8 +58,10 @@ function setup() {
   const fire = {
     touch: (type: string, touches: FakeTouch[], changed: FakeTouch[]) =>
       (handlers.get(type) as any)(new FakeTouchEvent(touches, changed)),
-    mouse: (type: string, x: number, y: number) =>
-      (handlers.get(type) as any)(new FakeMouseEvent(x, y)),
+    mouse: (type: string, x: number, y: number, firesTouchEvents?: boolean) =>
+      (handlers.get(type) as any)(
+        new FakeMouseEvent(x, y, firesTouchEvents),
+      ),
     has: (type: string) => handlers.has(type),
   };
   return { app, em, fire, root };
@@ -106,6 +114,81 @@ describe("EventManager 触摸记录与合成 mouse 抑制", () => {
     vi.setSystemTime(1_000_000 + 400);
     fire.mouse("mousedown", 25, 25);
     expect(onMouse).toHaveBeenCalledTimes(1);
+  });
+
+  it("长按后抬起：补发的 mouse 紧跟 touchend，仍被抑制", () => {
+    const { fire, root } = setup();
+    const btn = new Container({} as TinyUI);
+    btn.pivotX = 0;
+    btn.pivotY = 0;
+    btn.width = 100;
+    btn.height = 100;
+    root.addChild(btn);
+    btn.addEventListener("touchstart", (e) => e.markHandled());
+    btn.addEventListener("touchend", (e) => e.markHandled());
+    const onDown = vi.fn();
+    btn.addEventListener("mousedown", onDown);
+
+    fire.touch("touchstart", [new FakeTouch(1, 25, 25)], [new FakeTouch(1, 25, 25)]);
+    vi.setSystemTime(1_000_000 + 900);
+    fire.touch("touchend", [new FakeTouch(1, 25, 25)], [new FakeTouch(1, 25, 25)]);
+    vi.setSystemTime(1_000_000 + 940);
+    fire.mouse("mousedown", 25, 25);
+
+    expect(onDown).not.toHaveBeenCalled();
+  });
+
+  it("浏览器标注为触摸补发的 mouse 即使迟到很久也被丢弃", () => {
+    const { fire, root } = setup();
+    const btn = new Container({} as TinyUI);
+    btn.pivotX = 0;
+    btn.pivotY = 0;
+    btn.width = 100;
+    btn.height = 100;
+    root.addChild(btn);
+    btn.addEventListener("touchstart", (e) => e.markHandled());
+    btn.addEventListener("touchend", (e) => e.markHandled());
+    const onDown = vi.fn();
+    btn.addEventListener("mousedown", onDown);
+
+    fire.touch("touchstart", [new FakeTouch(1, 25, 25)], [new FakeTouch(1, 25, 25)]);
+    vi.setSystemTime(1_000_000 + 900);
+    fire.touch("touchend", [new FakeTouch(1, 25, 25)], [new FakeTouch(1, 25, 25)]);
+    // 补发事件迟到 3 秒：仍按浏览器标记丢弃，不能当成新的按下。
+    vi.setSystemTime(1_000_000 + 3900);
+    fire.mouse("mousedown", 25, 25, true);
+
+    expect(onDown).not.toHaveBeenCalled();
+  });
+
+  it("触摸未被消费时真实鼠标不受影响", () => {
+    const { fire, root } = setup();
+    const btn = new Container({} as TinyUI);
+    btn.pivotX = 0;
+    btn.pivotY = 0;
+    btn.width = 100;
+    btn.height = 100;
+    root.addChild(btn);
+    const onDown = vi.fn();
+    btn.addEventListener("mousedown", onDown);
+    fire.mouse("mousedown", 25, 25, false);
+    expect(onDown).toHaveBeenCalledTimes(1);
+  });
+
+  it("触摸被消费后真实鼠标（firesTouchEvents=false）仍然放行", () => {
+    const { fire, root } = setup();
+    const btn = new Container({} as TinyUI);
+    btn.pivotX = 0;
+    btn.pivotY = 0;
+    btn.width = 100;
+    btn.height = 100;
+    root.addChild(btn);
+    btn.addEventListener("touchstart", (e) => e.markHandled());
+    const onDown = vi.fn();
+    btn.addEventListener("mousedown", onDown);
+    fire.touch("touchstart", [new FakeTouch(1, 25, 25)], [new FakeTouch(1, 25, 25)]);
+    fire.mouse("mousedown", 25, 25, false);
+    expect(onDown).toHaveBeenCalledTimes(1);
   });
 
   it("多指：任一指被消费 → 聚合 handled，mouse 抑制", () => {
