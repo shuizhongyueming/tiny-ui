@@ -77,6 +77,7 @@ precision mediump float;
 
 uniform sampler2D u_image;
 uniform bool u_useTexture;
+uniform bool u_passthrough;
 
 varying vec2 v_texCoord;
 varying vec4 v_color;
@@ -84,13 +85,18 @@ varying vec4 v_color;
 void main() {
   if (u_useTexture) {
     vec4 texColor = texture2D(u_image, v_texCoord);
-    // 适当处理透明度
-    vec4 color = texColor * v_color;
-    // 预乘 alpha：RGB 乘以 alpha，保持 alpha 不变
-    gl_FragColor = vec4(color.rgb * color.a, color.a);
-    // 确保完全透明的像素被正确处理
-    if (gl_FragColor.a < 0.01) {
-      discard;
+    if (u_passthrough) {
+      // 快照来自已预乘的默认 framebuffer，必须原样写回，不能再次预乘或混合。
+      gl_FragColor = texColor;
+    } else {
+      // 适当处理透明度
+      vec4 color = texColor * v_color;
+      // 预乘 alpha：RGB 乘以 alpha，保持 alpha 不变
+      gl_FragColor = vec4(color.rgb * color.a, color.a);
+      // 确保完全透明的像素被正确处理
+      if (gl_FragColor.a < 0.01) {
+        discard;
+      }
     }
   } else {
     // 预乘 alpha：RGB 乘以 alpha，保持 alpha 不变
@@ -119,6 +125,14 @@ interface TinyUIOption {
    * 空闲宿主帧，再补画同一场景；补绘不执行 tick 或资源任务。
    */
   manualRenderSettleFrames?: number;
+  /**
+   * 手动渲染后的补绘改为重复最后一帧快照。默认 false。
+   * 与 `manualRenderSettleFrames` 一起使用，只适用于独占默认画布最终帧、
+   * 关闭 autoRender 的实例。正常 render 后保存默认 framebuffer；后续补绘
+   * 只画一个全屏四边形，不遍历场景树，也不执行 tick 或资源任务。
+   * 用于 vivo 等宿主在快速交互时空闲帧重新呈现旧画面的场景。
+   */
+  repeatLastFrameDuringInteraction?: boolean;
 }
 
 
@@ -177,6 +191,7 @@ class TinyUI {
   _useTextureLocation: WebGLUniformLocation | null;
   private _tintLocation: WebGLUniformLocation | null;
   private _uvScaleLocation: WebGLUniformLocation | null;
+  private _passthroughLocation: WebGLUniformLocation | null;
 
   // 缓冲区
   private positionBuffer: WebGLBuffer;
@@ -214,6 +229,12 @@ class TinyUI {
   private _rafId: number | null = null;
   private _manualRenderSettle: ManualRenderSettle | null = null;
   private _manualRenderSettleFrames = 0;
+  private _repeatLastFrameDuringInteraction = false;
+  private _lastFrameTexture: WebGLTexture | null = null;
+  private _lastFrameTextureWidth = 0;
+  private _lastFrameTextureHeight = 0;
+  private _lastFrameValid = false;
+  private _lastFrameFailed = false;
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -291,10 +312,18 @@ class TinyUI {
     this.updateViewport();
 
     const settleFrames = option.manualRenderSettleFrames ?? 0;
+    this._repeatLastFrameDuringInteraction = option.repeatLastFrameDuringInteraction === true;
+    if (this._repeatLastFrameDuringInteraction && option.glState) {
+      console.warn("[TinyUI] repeatLastFrameDuringInteraction requires an exclusive canvas");
+    }
     this._manualRenderSettleFrames = Number.isFinite(settleFrames) ? Math.max(0, Math.floor(settleFrames)) : 0;
+    if (this._repeatLastFrameDuringInteraction && this._manualRenderSettleFrames <= 0) {
+      console.warn("[TinyUI] repeatLastFrameDuringInteraction requires manualRenderSettleFrames > 0");
+    }
     if (this._manualRenderSettleFrames > 0) {
       this._manualRenderSettle = createManualRenderSettle({
         draw: () => this._drawCompletedScene(),
+        waitForIdle: !this._repeatLastFrameDuringInteraction,
         requestFrame: (callback) => requestAnimationFrame(callback),
         cancelFrame: (id) => cancelAnimationFrame(id as number),
       });
@@ -389,6 +418,10 @@ class TinyUI {
     this._uvScaleLocation = this.gl.getUniformLocation(
       this.shaderProgram,
       "u_uvScale",
+    );
+    this._passthroughLocation = this.gl.getUniformLocation(
+      this.shaderProgram,
+      "u_passthrough",
     );
 
     // 使用着色器程序
@@ -553,7 +586,120 @@ class TinyUI {
 
     // 每次手动渲染都重新计时。连续渲染期间只排队、不补画；画面停止变化后
     // 才由调度器写满交换链。页面不需要知道自己的动画何时结束。
-    if (!patch && !this._autoRender) this._manualRenderSettle?.request(this._manualRenderSettleFrames);
+    if (patch) {
+      // patch 帧改变了最终画面，但本实现只快照完整帧；旧快照必须立即失效，
+      // 否则补绘会把 patch 之前的整帧盖回来。
+      this._lastFrameValid = false;
+      if (this._repeatLastFrameDuringInteraction) {
+        this._manualRenderSettle?.cancel();
+      } else if (!this._autoRender) {
+        this._manualRenderSettle?.request(this._manualRenderSettleFrames);
+      }
+    } else if (!this._autoRender) {
+      if (this._repeatLastFrameDuringInteraction && this._manualRenderSettle) this._captureLastFrame();
+      this._manualRenderSettle?.request(this._manualRenderSettleFrames);
+    }
+  }
+
+  /** 保存刚完成的默认 framebuffer，供后续轻量补绘使用。 */
+  private _captureLastFrame() {
+    // 只允许在完整帧结束后捕获，避免 tick 内的嵌套 render 保存半成品。
+    if (this._glSafeDepth > 0) return;
+    const width = this.canvas.width;
+    const height = this.canvas.height;
+    if (width <= 0 || height <= 0 || this._lastFrameFailed) return;
+    const gl = this.gl;
+    if (gl.isContextLost()) return;
+    const maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
+    if (width > maxTextureSize || height > maxTextureSize) {
+      this._lastFrameFailed = true;
+      this._lastFrameValid = false;
+      console.warn("[TinyUI] repeatLastFrameDuringInteraction disabled: canvas exceeds MAX_TEXTURE_SIZE");
+      return;
+    }
+    // 快照与重放都只支持默认 framebuffer；共享引擎的 FBO 必须回退完整绘制。
+    if (gl.getParameter(gl.FRAMEBUFFER_BINDING) !== null) {
+      this._lastFrameValid = false;
+      return;
+    }
+
+    this._glSafeDepth++;
+    try {
+      this.withManagedGLState(() => {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.activeTexture(gl.TEXTURE0);
+        if (!this._lastFrameTexture) this._lastFrameTexture = gl.createTexture();
+        if (!this._lastFrameTexture) return;
+        gl.bindTexture(gl.TEXTURE_2D, this._lastFrameTexture);
+        if (this._lastFrameTextureWidth !== width || this._lastFrameTextureHeight !== height) {
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+          // 先清空历史错误，确保后面读到的是本次分配的结果。
+          for (let i = 0; i < 8; i++) {
+            if (gl.getError() === gl.NO_ERROR) break;
+          }
+          const format = gl.getContextAttributes()?.alpha === false ? gl.RGB : gl.RGBA;
+          gl.texImage2D(gl.TEXTURE_2D, 0, format, width, height, 0, format, gl.UNSIGNED_BYTE, null);
+          const allocError = gl.getError();
+          if (allocError !== gl.NO_ERROR) {
+            this._lastFrameFailed = true;
+            this._lastFrameValid = false;
+            this._lastFrameTextureWidth = 0;
+            this._lastFrameTextureHeight = 0;
+            this._releaseLastFrame();
+            console.warn("[TinyUI] repeatLastFrameDuringInteraction disabled: texture allocation failed", allocError);
+            return;
+          }
+          this._lastFrameTextureWidth = width;
+          this._lastFrameTextureHeight = height;
+        } else {
+          // 复用已有纹理时也要排空历史错误，只把本次 copy 的错误归因给快照。
+          for (let i = 0; i < 8; i++) {
+            if (gl.getError() === gl.NO_ERROR) break;
+          }
+        }
+        gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+        const error = gl.getError();
+        if (error !== gl.NO_ERROR) {
+          this._lastFrameFailed = true;
+          this._lastFrameValid = false;
+          this._releaseLastFrame();
+          console.warn("[TinyUI] repeatLastFrameDuringInteraction disabled:", error);
+          return;
+        }
+        this._lastFrameValid = true;
+      }, false);
+    } finally {
+      this._glSafeDepth--;
+    }
+  }
+
+  /** 默认 framebuffer 的纹理坐标与屏幕 Y 方向相反，绘制时翻转。 */
+  private _drawLastFrame(): boolean {
+    const texture = this._lastFrameTexture;
+    const width = this._lastFrameTextureWidth;
+    const height = this._lastFrameTextureHeight;
+    if (!this._lastFrameValid || this._lastFrameFailed || !texture) return false;
+    if (!this._passthroughLocation) return false;
+    if (width !== this.canvas.width || height !== this.canvas.height) return false;
+    this.applyRenderState();
+    const matrix = new Matrix();
+    matrix.translate(0, height).scale(1, -1);
+    // 快照已是预乘像素，原样写回；关闭混合避免 alpha 在多次补绘中累积。
+    this.gl.disable(this.gl.BLEND);
+    this._drawTexturedQuad(matrix, width, height, texture, 1, 1, 1, true);
+    this.gl.enable(this.gl.BLEND);
+    return true;
+  }
+
+  private _releaseLastFrame() {
+    if (this._lastFrameTexture) this.gl.deleteTexture(this._lastFrameTexture);
+    this._lastFrameTexture = null;
+    this._lastFrameTextureWidth = 0;
+    this._lastFrameTextureHeight = 0;
+    this._lastFrameValid = false;
   }
 
   /** 只重画最后一次完成画面；不执行 tick、GL 任务或业务回调。 */
@@ -562,6 +708,7 @@ class TinyUI {
     this._glSafeDepth++;
     try {
       this.withManagedGLState(() => {
+        if (this._repeatLastFrameDuringInteraction && this._drawLastFrame()) return;
         this._drawScene(false);
       }, false);
     } finally {
@@ -908,6 +1055,7 @@ class TinyUI {
     alpha: number,
     uvScaleX: number = 1,
     uvScaleY: number = 1,
+    passthrough: boolean = false,
   ) {
     const gl = this.gl;
 
@@ -933,6 +1081,7 @@ class TinyUI {
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.quadIndexBuffer);
 
     gl.uniform1i(this._useTextureLocation, 1);
+    gl.uniform1i(this._passthroughLocation, passthrough ? 1 : 0);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.uniform1i(this._imageLocation, 0);
@@ -1091,6 +1240,7 @@ class TinyUI {
     try {
       // 先冲掉销毁前排队的 GL 任务（共享 canvas 时其他方可能排了上传/删除）
       this._flushGLTasks();
+      this._releaseLastFrame();
 
       // 先销毁节点：节点的 destroy 会再排队纹理删除任务，
       // 所以必须在 textureManager.destroy() 之前再冲一次，否则这些删除永远不执行。
@@ -1200,6 +1350,7 @@ class TinyUI {
     if (value) {
       // 自动循环独占帧后，补绘会与每帧 render 叠加。
       this._manualRenderSettle?.cancel();
+      this._releaseLastFrame();
       this._startTickLoop();
     } else {
       this._stopTickLoop();

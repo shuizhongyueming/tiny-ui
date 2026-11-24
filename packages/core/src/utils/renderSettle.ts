@@ -14,6 +14,12 @@ export interface ManualRenderSettleOptions {
   requestFrame: (callback: () => void) => unknown;
   cancelFrame?: (id: unknown) => void;
   onError?: (error: unknown) => void;
+  /**
+   * 是否先让出一个完全空闲的宿主帧。默认 true。
+   * 最后一帧快照模式传 false：新 render 会通过 generation 阻止旧快照绘制，
+   * 下一宿主帧即可重放最新快照，避免 vivo 在多等的一帧里重新呈现旧画面。
+   */
+  waitForIdle?: boolean;
 }
 
 export interface ManualRenderSettle {
@@ -23,6 +29,7 @@ export interface ManualRenderSettle {
 }
 
 export function createManualRenderSettle(options: ManualRenderSettleOptions): ManualRenderSettle {
+  const waitForIdle = options.waitForIdle !== false;
   let remaining = 0;
   let frameId: unknown = null;
   let frameToken: number | null = null;
@@ -65,7 +72,7 @@ export function createManualRenderSettle(options: ManualRenderSettleOptions): Ma
     }
 
     // 先让出一个宿主帧，确认手动渲染真的停止，再开始补画。
-    if (!armed) {
+    if (waitForIdle && !armed) {
       armed = true;
       schedule();
       return;

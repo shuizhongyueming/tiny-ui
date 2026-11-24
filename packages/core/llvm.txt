@@ -164,9 +164,19 @@ class TinyUI {
 3. `render()` 会清空画布；`patchRender()` 不清空，用于叠加渲染
 4. `manualRenderSettleFrames` 默认 0。设置后，每次手动 `render()` 都会重新计时：
    连续渲染期间不补画，画面停止变化一个宿主帧后才开始补画，最多补指定的帧数。
+   快照模式（第 5 条）改为下一宿主帧直接重放，新 render 仍会通过 generation
+   丢弃旧快照。
    补绘跳过 tick 与 GL 任务，只重复当前场景。页面不需要在过渡结束时手动调用；
    滚动和动画因为持续 render，不会被双倍绘制。仅对独占最终帧且关闭 `autoRender`
    的实例设置（vivo 实测 12 帧）。
+5. `repeatLastFrameDuringInteraction` 默认 false。开启后，完整手动 `render()` 会保存
+   默认 framebuffer，后续补绘只重放最后一帧快照，不再遍历场景树。快照按画布尺寸
+   分配，销毁或开启 `autoRender` 时释放；尺寸变化后自动重新分配。`patchRender()`
+   会让旧快照失效；快照模式随后停止补绘，直到下一次完整 `render()`，非快照模式
+   仍按原语义排补绘。快照必须是默认 framebuffer，且按 context 的 alpha 选择 RGB/RGBA；
+   复制失败会永久关闭本实例的快照并回退完整绘制。它适用于快速交互期间宿主在
+   空闲帧重新呈现旧画面的场景，仍需配合 `manualRenderSettleFrames` 使用；与共享
+   canvas 的 `glState` 一起使用会输出警告。
 
 **常见坑**：
 - WebGL 上下文创建失败会抛出 `Error("WebGL not supported")`

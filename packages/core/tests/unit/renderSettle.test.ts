@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { createManualRenderSettle } from "../../src/utils/renderSettle";
 
-function harness(draw = vi.fn()) {
+function harness(draw = vi.fn(), waitForIdle?: boolean) {
   const queue: Array<{ id: number; callback: () => void }> = [];
   const cancel = vi.fn();
   let nextId = 0;
@@ -13,6 +13,7 @@ function harness(draw = vi.fn()) {
       return id;
     },
     cancelFrame: cancel,
+    waitForIdle,
   });
   return {
     settle,
@@ -50,6 +51,16 @@ describe("createManualRenderSettle", () => {
     h.flush();
     h.flush();
     expect(h.draw).toHaveBeenCalledTimes(3);
+    expect(h.queue).toHaveLength(0);
+  });
+
+  it("快照模式不多等一个空闲宿主帧", () => {
+    const h = harness(vi.fn(), false);
+    h.settle.request(2);
+    h.flush();
+    expect(h.draw).toHaveBeenCalledTimes(1);
+    h.flush();
+    expect(h.draw).toHaveBeenCalledTimes(2);
     expect(h.queue).toHaveLength(0);
   });
 
