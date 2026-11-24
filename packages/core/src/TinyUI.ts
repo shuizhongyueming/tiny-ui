@@ -1,6 +1,8 @@
 import { Bitmap } from "./Bitmap";
 import { Text } from "./Text";
 import { Container } from "./Container";
+import { Row } from "./Row";
+import { Column } from "./Column";
 import { DisplayObject } from "./DisplayObject";
 import { Graphics } from "./Graphics";
 import { isDiagnosticsEnabled, setDiagnosticsEnabled } from "./utils/diagnostics";
@@ -15,7 +17,7 @@ import {
   type PixelTextureOptions,
 } from "./utils/TextureManager";
 import { GLState } from "./utils/GLState";
-import { layoutRow, layoutColumn } from "./utils/layout";
+import { layoutRow, layoutColumn, type RowLayoutOptions } from "./utils/layout";
 import { createManualRenderSettle, type ManualRenderSettle } from "./utils/renderSettle";
 
 type CachedGeometry = {
@@ -1291,6 +1293,15 @@ class TinyUI {
     const container = new Container(this, name);
     return container;
   }
+
+  createRow(name?: string, options?: RowLayoutOptions): Row {
+    return new Row(this, name, options);
+  }
+
+  createColumn(name?: string, options?: RowLayoutOptions): Column {
+    return new Column(this, name, options);
+  }
+
   /**
    * 创建 Graphics。
    *

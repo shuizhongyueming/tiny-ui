@@ -44,6 +44,27 @@ describe('Text border', () => {
     return { count, minX, minY, maxX, maxY };
   };
 
+  it('should use inkBounds as layoutBounds', () => {
+    const text = createText('W');
+
+    expect(text.layoutBounds).toBe(text.inkBounds);
+  });
+
+  it('should fall back to line metrics when inkBounds cannot be read', () => {
+    const text = createText('Visible');
+    const ctx = (text as any).canvas.getContext('2d')!;
+    vi.spyOn(ctx, 'getImageData').mockImplementation(() => {
+      throw new Error('read blocked');
+    });
+
+    expect(text.layoutBounds).toEqual({
+      x: 0,
+      y: text.visualTop,
+      width: text.width,
+      height: text.visualHeight,
+    });
+  });
+
   it('should expand texture size by borderWidth in plain path', () => {
     const text = createText('Hello Border');
     text.updateTexture();
@@ -433,7 +454,7 @@ describe('Text 度量在渲染前就可用', () => {
     text.fontSize = 24;
     text.text = 'Ag';
 
-    // 视觉度量是布局的基础（layoutColumn 的 useInk 直接读它们）
+    // 行盒度量是 inkBounds 读取失败时的布局降级边界
     expect(text.visualHeight).toBeGreaterThan(0);
     expect(text.visualHeight).toBeLessThanOrEqual(text.height);
     expect(text.baselineOffset).toBeGreaterThan(0);

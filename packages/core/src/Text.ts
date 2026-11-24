@@ -1,5 +1,6 @@
 import { DisplayObject } from "./DisplayObject";
 import type TinyUI from "./TinyUI";
+import type { Rect } from "./type";
 import { type Matrix } from "./utils/Matrix";
 import { nextPowerOfTwo } from "./utils/Power2";
 import { BBCodeParser } from "./utils/BBCodeParser";
@@ -276,11 +277,22 @@ export class Text extends DisplayObject {
     return this._visualTop;
   }
 
-  /** 文字 ink 的高度。 */
+  /** 文字行盒内容的高度。 */
   get visualHeight(): number {
     return this._visualHeight;
   }
 
+  /** Flex 排版使用真实字形边界；读取失败时退回行盒边界。 */
+  get layoutBounds(): Readonly<Rect> {
+    const ink = this.inkBounds;
+    if (ink) return ink;
+    return {
+      x: 0,
+      y: this.visualTop,
+      width: this.width,
+      height: this.visualHeight,
+    };
+  }
 
   /**
    * 基线相对节点盒顶边的偏移。

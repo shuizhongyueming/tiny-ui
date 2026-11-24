@@ -22,7 +22,7 @@ async function openScene(page: import("@playwright/test").Page) {
   return page.evaluate(() => (window as any).layoutMetrics as any[]);
 }
 
-test("截图基线：六种布局场景", async ({ page }) => {
+test("截图基线：多种布局场景", async ({ page }) => {
   await openScene(page);
   await expect(page.locator("canvas#game")).toHaveScreenshot("layout-scenarios.png", {
     maxDiffPixelRatio: 0.01,
@@ -103,29 +103,38 @@ test("visible=false 不占位，间距也不为它留着", async ({ page }) => {
   expect(Math.round((b.x - (a.x + a.w)) * 100) / 100).toBe(10);
 });
 
-test("useInk 让文字按视觉边界堆叠，总高明显小于盒边界", async ({ page }) => {
+test("Text 自动按 layoutBounds 堆叠", async ({ page }) => {
   const metrics = await openScene(page);
-  const inkOn = metrics[6];
-  const inkOff = metrics[7];
+  const col = metrics[6];
+  expect(col.kind).toBe("column");
 
-  expect(inkOn.kind).toBe("column");
-  expect(inkOff.kind).toBe("column");
+  const [first, second, third] = col.children;
+  expect(first.layoutBounds.width).toBeGreaterThan(0);
+  expect(first.layoutBounds.height).toBeGreaterThan(0);
+  expect(Math.round((first.y + first.layoutBounds.y) * 100) / 100).toBe(0);
 
-  // 同样的内容、同样的 gap，只差 useInk
-  expect(inkOn.children.length).toBe(inkOff.children.length);
+  const step = Math.round(
+    ((second.y + second.layoutBounds.y) - (first.y + first.layoutBounds.y)) * 100,
+  ) / 100;
+  expect(step).toBe(Math.round((first.layoutBounds.height + 8) * 100) / 100);
   expect(
-    inkOn.height,
-    `useInk 应更紧凑：${inkOn.height} vs ${inkOff.height}`,
-  ).toBeLessThan(inkOff.height);
+    Math.round((third.y + third.layoutBounds.y + third.layoutBounds.height) * 100) / 100,
+  ).toBe(col.height);
+});
 
-  // useInk 的行距 = visualHeight + gap；不用 useInk 的行距 = 盒高 + gap
-  const inkStep = inkOn.children[1].y - inkOn.children[0].y;
-  const boxStep = inkOff.children[1].y - inkOff.children[0].y;
-  expect(inkStep).toBeLessThan(boxStep);
+test("alpha=0 保留排版位置", async ({ page }) => {
+  const metrics = await openScene(page);
+  const row = metrics[7];
+  const [a, transparent, b] = row.children;
 
-  // useInk 时子节点的 y 会是负值：盒顶被上推，让 ink 从容器顶开始
-  const firstVisualTop = inkOn.children[0].y + inkOn.children[0].visualTop;
-  expect(Math.round(firstVisualTop * 100) / 100).toBe(0);
+  expect(row.kind).toBe("row");
+  expect(transparent.alpha).toBe(0);
+  expect(transparent.visible).toBe(true);
+  expect(b.x).toBe(96);
+  expect(row.width).toBe(134);
+  expect(row.unmanaged).toEqual([
+    { x: 122, y: -6, w: 12, h: 12, parent: true },
+  ]);
 });
 
 test("layoutColumn 的 gaps 与统一 gap 都按配置生效", async ({ page }) => {

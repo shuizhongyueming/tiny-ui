@@ -153,6 +153,11 @@ export class DisplayObject extends Emitter {
     return this.visualTop + this.visualHeight;
   }
 
+  /** Flex 排版使用的本地边界；Text 覆盖为真实字形边界。 */
+  get layoutBounds(): Readonly<Rect> {
+    return { x: 0, y: 0, width: this.width, height: this.height };
+  }
+
   protected setWidth(value: number): void {
     const oldValue = this._width;
     this._width = value;
@@ -168,7 +173,7 @@ export class DisplayObject extends Emitter {
    * 设置**布局尺寸**（相对 `scaleX/scaleY` 独立）。
    *
    * 布局尺寸与视觉变换是两件事，和 CSS 一致：
-   * - `width/height` 参与流式布局（`layoutRow` 用它算位置和间距）；
+   * - `width/height` 提供默认 `layoutBounds`，参与流式布局的位置和间距计算；
    * - `scaleX/scaleY` 只影响渲染，**不改变布局**（对应 CSS 的 `transform: scale()`）。
    *
    * 所以「把一个 256px 的图标显示成 20px」应该用 `setSize(20, 20)`，

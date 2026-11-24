@@ -41,19 +41,6 @@ export interface RowLayoutOptions {
   gaps?: number[];
   /** 交叉轴对齐。row 默认 "center"，column 默认 "start"。 */
   align?: CrossAlign;
-  /**
-   * 间距按**视觉边界**（`visualTop` / `visualHeight`）算，而不是盒边界。
-   *
-   * `Text` 的盒顶有 `topPadding`、盒底只有 2px 留白，盒是"上宽下窄"的：
-   * 按盒堆叠时每一行都会多出一点空隙，几行叠下来能漂 20+ 设计单位。
-   * 垂直堆叠文字时应该打开这个选项。
-   */
-  useInk?: boolean;
-  /**
-   * 是否跳过 `visible === false` 的子节点。
-   * 默认 true —— 隐藏的节点不该占用宽度和间距（对应 CSS 的 `display:none`）。
-   */
-  skipInvisible?: boolean;
 }
 
 export interface RowLayoutResult {
@@ -63,7 +50,7 @@ export interface RowLayoutResult {
   height: number;
 }
 
-/* 布局只读 width/height，**不乘 scale**。
+/* 布局只读 layoutBounds，**不乘 scale**。
    scaleX/scaleY 是视觉变换（对应 CSS transform），改了不影响布局 ——
    这正是动画不会把排版带偏的原因。要把 Bitmap 显示成目标尺寸请用 setSize()。 */
 
@@ -87,11 +74,9 @@ export function layoutRow(
   const gap = options.gap ?? 0;
   const gaps = options.gaps;
   const align = options.align ?? "center";
-  const skipInvisible = options.skipInvisible !== false;
-
-  const items = skipInvisible
-    ? children.filter((c) => c && c.visible !== false)
-    : children.filter(Boolean);
+  const items = children
+    .filter((node) => node && node.visible !== false)
+    .map((node) => ({ node, bounds: node.layoutBounds }));
 
   if (items.length === 0) {
     container._setWidth(0);
@@ -99,65 +84,51 @@ export function layoutRow(
     return { width: 0, height: 0 };
   }
 
-  /* ---- 1. 交叉轴尺寸与基线 ----
-     基线对齐要先知道「行内最大基线偏移」和「基线以下最深的部分」，
-     容器高 = 二者之和；否则行会短一截、下方内容溢出容器。 */
   let maxHeight = 0;
   let maxBaseline = 0;
   let belowBaseline = 0;
-  for (const it of items) {
-    const h = it.height;
-    const b = it.baselineOffset;
-    if (h > maxHeight) maxHeight = h;
-    if (b > maxBaseline) maxBaseline = b;
-    if (h - b > belowBaseline) belowBaseline = h - b;
+  for (const { node, bounds } of items) {
+    const baseline = node.baselineOffset;
+    if (bounds.height > maxHeight) maxHeight = bounds.height;
+    if (baseline > maxBaseline) maxBaseline = baseline;
+    if (node.height - baseline > belowBaseline) {
+      belowBaseline = node.height - baseline;
+    }
   }
   const rowHeight =
     align === "baseline" ? maxBaseline + belowBaseline : maxHeight;
 
-  /* ---- 2. 水平依次放置 ---- */
   let cursor = 0;
   for (let i = 0; i < items.length; i++) {
-    const it = items[i];
-    const w = it.width;
-    /* x 是锚点位置：要让节点**左缘**落在 cursor，
-       需要 x = cursor + pivotX * 显示宽度（pivot = x/y 指向节点上哪个点） */
-    it.x = cursor + it.pivotX * w;
+    const { node, bounds } = items[i];
+    node.x = cursor - bounds.x + node.pivotX * node.width;
 
-    /* ---- 3. 交叉轴 ---- */
-    const h = it.height;
     switch (align) {
       case "start":
-        /* 顶边对齐：y = pivotY * h */
-        it.y = it.pivotY * h;
+        node.y = -bounds.y + node.pivotY * node.height;
         break;
       case "end":
-        it.y = rowHeight - h + it.pivotY * h;
+        node.y = rowHeight - bounds.y - bounds.height + node.pivotY * node.height;
         break;
-      case "baseline": {
-        /* 让节点的基线落在 maxBaseline 这条线上 */
-        const b = it.baselineOffset;
-        it.y = maxBaseline - b + it.pivotY * h;
+      case "baseline":
+        node.y = maxBaseline - node.baselineOffset + node.pivotY * node.height;
         break;
-      }
       case "center":
       default:
-        it.y = (rowHeight - h) / 2 + it.pivotY * h;
+        node.y = (rowHeight - bounds.height) / 2 - bounds.y + node.pivotY * node.height;
         break;
     }
 
-    /* 最后一项后面不再加间距，否则宽度会多算一个 step */
     if (i < items.length - 1) {
-      cursor += w + (gaps ? gaps[i] ?? gap : gap);
+      cursor += bounds.width + (gaps ? gaps[i] ?? gap : gap);
     } else {
-      cursor += w;
+      cursor += bounds.width;
     }
   }
 
-  const width = cursor;
-  container._setWidth(width);
+  container._setWidth(cursor);
   container._setHeight(rowHeight);
-  return { width, height: rowHeight };
+  return { width: cursor, height: rowHeight };
 }
 
 /**
@@ -173,12 +144,9 @@ export function layoutColumn(
   const gap = options.gap ?? 0;
   const gaps = options.gaps;
   const align = options.align ?? "start";
-  const skipInvisible = options.skipInvisible !== false;
-  const useInk = options.useInk === true;
-
-  const items = skipInvisible
-    ? children.filter((c) => c && c.visible !== false)
-    : children.filter(Boolean);
+  const items = children
+    .filter((node) => node && node.visible !== false)
+    .map((node) => ({ node, bounds: node.layoutBounds }));
 
   if (items.length === 0) {
     container._setWidth(0);
@@ -187,42 +155,37 @@ export function layoutColumn(
   }
 
   let maxWidth = 0;
-  for (const it of items) maxWidth = Math.max(maxWidth, it.width);
+  for (const { bounds } of items) {
+    maxWidth = Math.max(maxWidth, bounds.width);
+  }
 
-  /* useInk：按视觉边界堆叠。
-     视觉顶 = 盒顶 + visualTop，所以子节点的 y（盒顶位置）要减去 visualTop，
-     让"视觉顶"落在游标处；步进用 visualHeight 而不是盒高。 */
   let cursor = 0;
   for (let i = 0; i < items.length; i++) {
-    const it = items[i];
-    const inkTop = useInk ? it.visualTop : 0;
-    const inkH = useInk ? it.visualHeight : it.height;
-    it.y = cursor - inkTop + it.pivotY * it.height;
+    const { node, bounds } = items[i];
+    node.y = cursor - bounds.y + node.pivotY * node.height;
 
-    const w = it.width;
     switch (align) {
       case "center":
-        it.x = (maxWidth - w) / 2 + it.pivotX * w;
+        node.x = (maxWidth - bounds.width) / 2 - bounds.x + node.pivotX * node.width;
         break;
       case "end":
-        it.x = maxWidth - w + it.pivotX * w;
+        node.x = maxWidth - bounds.x - bounds.width + node.pivotX * node.width;
         break;
       case "start":
       case "baseline":
       default:
-        it.x = it.pivotX * w;
+        node.x = -bounds.x + node.pivotX * node.width;
         break;
     }
 
     if (i < items.length - 1) {
-      cursor += inkH + (gaps ? gaps[i] ?? gap : gap);
+      cursor += bounds.height + (gaps ? gaps[i] ?? gap : gap);
     } else {
-      cursor += inkH;
+      cursor += bounds.height;
     }
   }
 
-  const height = cursor;
   container._setWidth(maxWidth);
-  container._setHeight(height);
-  return { width: maxWidth, height };
+  container._setHeight(cursor);
+  return { width: maxWidth, height: cursor };
 }

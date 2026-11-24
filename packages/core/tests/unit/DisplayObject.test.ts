@@ -71,6 +71,15 @@ describe('DisplayObject', () => {
     expect(bounds.height).toBe(100);
   });
 
+  it('should use the node box as default layoutBounds', () => {
+    const obj = new DisplayObject(mockApp);
+    obj.setSize(100, 40);
+    obj.x = 50;
+    obj.y = 60;
+
+    expect(obj.layoutBounds).toEqual({ x: 0, y: 0, width: 100, height: 40 });
+  });
+
   it('should handle hit test', () => {
     const obj = new DisplayObject(mockApp);
     obj.setWidth(100);

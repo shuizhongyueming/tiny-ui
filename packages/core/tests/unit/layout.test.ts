@@ -77,14 +77,14 @@ describe("layoutRow", () => {
     expect(r.width).toBe(160);
   });
 
-  it("skipInvisible=false 时隐藏节点也占位", () => {
+  it("alpha=0 的节点仍参与排版", () => {
     const row = new Container(mockApp);
     const a = node(100, 20);
-    const hidden = node(50, 20);
-    hidden.visible = false;
-    [a, hidden].forEach((n) => row.addChild(n));
+    const transparent = node(50, 20);
+    transparent.alpha = 0;
+    [a, transparent].forEach((n) => row.addChild(n));
 
-    const r = layoutRow(row, [a, hidden], { gap: 10, skipInvisible: false });
+    const r = layoutRow(row, [a, transparent], { gap: 10 });
 
     expect(r.width).toBe(160);
   });
@@ -120,6 +120,32 @@ describe("layoutRow", () => {
     expect(r.height).toBe(40);
     expect(short.y).toBe(15); // (40-10)/2
     expect(tall.y).toBe(0);
+  });
+
+  it("自动按 layoutBounds 排列主轴和交叉轴", () => {
+    class InkNode extends DisplayObject {
+      get layoutBounds() {
+        return { x: 3, y: 11, width: 24, height: 19 };
+      }
+    }
+    const row = new Container(mockApp);
+    const text = new InkNode(mockApp);
+    text.setSize(30, 42);
+    text.pivotX = 0;
+    text.pivotY = 0;
+    const icon = node(16, 16);
+    [text, icon].forEach((n) => row.addChild(n));
+
+    const r = layoutRow(row, [text, icon], { gap: 4, align: "center" });
+
+    expect(text.x).toBe(-3);
+    expect(icon.x).toBe(28);
+    expect(text.y).toBe(-11);
+    expect(icon.y).toBe(1.5);
+    expect(text.y + text.layoutBounds.y + text.layoutBounds.height / 2).toBe(9.5);
+    expect(icon.y + icon.layoutBounds.height / 2).toBe(9.5);
+    expect(r.width).toBe(44);
+    expect(r.height).toBe(19);
   });
 
   it("align=baseline 让不同高度节点的基线落在同一条线上", () => {
@@ -241,14 +267,10 @@ describe("layoutColumn", () => {
     expect(c.y).toBe(40); // 16 + 10 + 14
   });
 
-  it("🚨 useInk：按视觉边界堆叠，不用盒边界", () => {
-    // 造一个"盒 100 高、但视觉内容只占中间 40"的节点（类似 Text 的 topPadding）
+  it("自动按 layoutBounds 堆叠并处理边界偏移", () => {
     class InkNode extends DisplayObject {
-      get visualTop() {
-        return 30;
-      }
-      get visualHeight() {
-        return 40;
+      get layoutBounds() {
+        return { x: 5, y: 30, width: 10, height: 40 };
       }
     }
     const col = new Container(mockApp);
@@ -260,16 +282,12 @@ describe("layoutColumn", () => {
     col.addChild(ink);
     col.addChild(plain);
 
-    // 不用 useInk：按 100 的盒高走，间距从盒底开始
     layoutColumn(col, [ink, plain], { gap: 10 });
-    expect(plain.y).toBe(110);
 
-    // useInk：游标按"视觉顶/视觉高"推进，于是 ink 的盒顶被推到 -30，
-    // 让它的视觉内容从容器顶开始；下一个节点从视觉底 40 再加 10 开始。
-    layoutColumn(col, [ink, plain], { gap: 10, useInk: true });
-    expect(ink.y).toBe(-30); // 视觉顶 = -30 + 30 = 0
-    expect(plain.y).toBe(50); // 视觉高 40 + gap 10
-    expect(col.height).toBe(70); // 50 + 20
+    expect(ink.x).toBe(-5);
+    expect(ink.y).toBe(-30);
+    expect(plain.y).toBe(50);
+    expect(col.height).toBe(70);
   });
 });
 
