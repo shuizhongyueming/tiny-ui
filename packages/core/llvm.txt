@@ -174,9 +174,14 @@ class TinyUI {
    分配，销毁或开启 `autoRender` 时释放；尺寸变化后自动重新分配。`patchRender()`
    会让旧快照失效；快照模式随后停止补绘，直到下一次完整 `render()`，非快照模式
    仍按原语义排补绘。快照必须是默认 framebuffer，且按 context 的 alpha 选择 RGB/RGBA；
-   复制失败会永久关闭本实例的快照并回退完整绘制。它适用于快速交互期间宿主在
-   空闲帧重新呈现旧画面的场景，仍需配合 `manualRenderSettleFrames` 使用；与共享
+   首次分配或尺寸变化后的首次复制若失败会永久关闭本实例的快照并回退完整绘制，
+   稳态帧不再每帧调用同步 `gl.getError()`。快照模式在每次手动 `render()` 后会以最新
+   generation 重排下一宿主帧，避免交互结束或输入间隙留出空宿主帧。它适用于快速交互期间
+   宿主在空闲帧重新呈现旧画面的场景，仍需配合 `manualRenderSettleFrames` 使用；与共享
    canvas 的 `glState` 一起使用会输出警告。
+6. `preserveGLState` 默认 true。与外部 3D 引擎共享画布时必须保持 true；TinyUI 独占
+   画布时可设为 false，跳过 `GLState` 包装与每帧同步 `getVertexAttrib` 快照/恢复，
+   避免移动 GPU 管线停顿。
 
 **常见坑**：
 - WebGL 上下文创建失败会抛出 `Error("WebGL not supported")`

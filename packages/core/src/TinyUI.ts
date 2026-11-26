@@ -133,6 +133,12 @@ interface TinyUIOption {
    * 用于 vivo 等宿主在快速交互时空闲帧重新呈现旧画面的场景。
    */
   repeatLastFrameDuringInteraction?: boolean;
+  /**
+   * 是否在每次 render 前后保存并恢复外部引擎的 WebGL 状态。默认 true。
+   * 与 3D 引擎共享画布时必须保持 true；TinyUI 独占画布时可设为 false，
+   * 跳过 GLState 包装与每帧 24 次同步 `getVertexAttrib` 查询，避免移动 GPU 管线停顿。
+   */
+  preserveGLState?: boolean;
 }
 
 
@@ -171,7 +177,8 @@ class TinyUI {
   contextOptions: WebGLContextAttributes;
 
   // 状态管理
-  private glState: GLState;
+  private glState: GLState | null = null;
+  private _preserveGLState: boolean = true;
 
   // 管理器
   shaderManager: ShaderManager;
@@ -235,6 +242,8 @@ class TinyUI {
   private _lastFrameTextureHeight = 0;
   private _lastFrameValid = false;
   private _lastFrameFailed = false;
+  private _lastFrameCopyChecked = false;
+  private _maxTextureSize = 0;
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -267,12 +276,15 @@ class TinyUI {
       throw new Error("WebGL not supported");
     }
 
-    if (option.glState) {
-      this.glState = option.glState;
-    } else {
-      this.glState = new GLState(this.gl);
+    this._preserveGLState = option.preserveGLState !== false;
+    if (this._preserveGLState) {
+      if (option.glState) {
+        this.glState = option.glState;
+      } else {
+        this.glState = new GLState(this.gl);
+      }
+      this.glState.install();
     }
-    this.glState.install();
 
     // 初始化管理器
     this.shaderManager = new ShaderManager(this.gl);
@@ -525,6 +537,15 @@ class TinyUI {
   }
 
   private withManagedGLState(renderFn: () => void, runTasks: boolean = true) {
+    if (!this._preserveGLState) {
+      if (runTasks) {
+        this._executeTicks();
+        this._flushGLTasks();
+      }
+      renderFn();
+      return;
+    }
+
     const attribSnapshot = this.snapshotAttribs(this.getManagedAttribIndices());
 
     this.stashGLState();
@@ -549,6 +570,8 @@ class TinyUI {
     gl.disable(gl.STENCIL_TEST);
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.SCISSOR_TEST);
+    this._currentScissor = { enabled: false, x: 0, y: 0, width: 0, height: 0 };
+    this._scissorStateStack.length = 0;
     gl.depthMask(false);
     gl.colorMask(true, true, true, true);
     gl.enable(gl.BLEND);
@@ -579,6 +602,16 @@ class TinyUI {
     try {
       this.withManagedGLState(() => {
         this._drawScene(patch);
+        // 在同一次 GL safe section 内直接捕获快照，避免二次 snapshotAttribs/restoreGLState。
+        if (
+          !patch &&
+          !this._autoRender &&
+          this._repeatLastFrameDuringInteraction &&
+          this._manualRenderSettle &&
+          this._glSafeDepth === 1
+        ) {
+          this._captureLastFrame();
+        }
       });
     } finally {
       this._glSafeDepth--;
@@ -596,71 +629,75 @@ class TinyUI {
         this._manualRenderSettle?.request(this._manualRenderSettleFrames);
       }
     } else if (!this._autoRender) {
-      if (this._repeatLastFrameDuringInteraction && this._manualRenderSettle) this._captureLastFrame();
       this._manualRenderSettle?.request(this._manualRenderSettleFrames);
     }
   }
 
   /** 保存刚完成的默认 framebuffer，供后续轻量补绘使用。 */
   private _captureLastFrame() {
-    // 只允许在完整帧结束后捕获，避免 tick 内的嵌套 render 保存半成品。
-    if (this._glSafeDepth > 0) return;
+    // 只允许在最外层完整帧结束后捕获，避免 tick 内的嵌套 render 保存半成品。
+    if (this._glSafeDepth > 1) return;
     const width = this.canvas.width;
     const height = this.canvas.height;
     if (width <= 0 || height <= 0 || this._lastFrameFailed) return;
     const gl = this.gl;
     if (gl.isContextLost()) return;
-    const maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
-    if (width > maxTextureSize || height > maxTextureSize) {
+    if (this._maxTextureSize <= 0) {
+      this._maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
+    }
+    if (width > this._maxTextureSize || height > this._maxTextureSize) {
       this._lastFrameFailed = true;
       this._lastFrameValid = false;
       console.warn("[TinyUI] repeatLastFrameDuringInteraction disabled: canvas exceeds MAX_TEXTURE_SIZE");
       return;
     }
-    // 快照与重放都只支持默认 framebuffer；共享引擎的 FBO 必须回退完整绘制。
-    if (gl.getParameter(gl.FRAMEBUFFER_BINDING) !== null) {
+    // 快照与重放都只支持默认 framebuffer；共享引擎可能绑定 FBO，需回退完整绘制。
+    if (this._preserveGLState && gl.getParameter(gl.FRAMEBUFFER_BINDING) !== null) {
       this._lastFrameValid = false;
       return;
     }
 
-    this._glSafeDepth++;
-    try {
-      this.withManagedGLState(() => {
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-        gl.activeTexture(gl.TEXTURE0);
-        if (!this._lastFrameTexture) this._lastFrameTexture = gl.createTexture();
-        if (!this._lastFrameTexture) return;
-        gl.bindTexture(gl.TEXTURE_2D, this._lastFrameTexture);
-        if (this._lastFrameTextureWidth !== width || this._lastFrameTextureHeight !== height) {
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-          // 先清空历史错误，确保后面读到的是本次分配的结果。
-          for (let i = 0; i < 8; i++) {
-            if (gl.getError() === gl.NO_ERROR) break;
-          }
-          const format = gl.getContextAttributes()?.alpha === false ? gl.RGB : gl.RGBA;
-          gl.texImage2D(gl.TEXTURE_2D, 0, format, width, height, 0, format, gl.UNSIGNED_BYTE, null);
-          const allocError = gl.getError();
-          if (allocError !== gl.NO_ERROR) {
-            this._lastFrameFailed = true;
-            this._lastFrameValid = false;
-            this._lastFrameTextureWidth = 0;
-            this._lastFrameTextureHeight = 0;
-            this._releaseLastFrame();
-            console.warn("[TinyUI] repeatLastFrameDuringInteraction disabled: texture allocation failed", allocError);
-            return;
-          }
-          this._lastFrameTextureWidth = width;
-          this._lastFrameTextureHeight = height;
-        } else {
-          // 复用已有纹理时也要排空历史错误，只把本次 copy 的错误归因给快照。
-          for (let i = 0; i < 8; i++) {
-            if (gl.getError() === gl.NO_ERROR) break;
-          }
+    const doCapture = () => {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.activeTexture(gl.TEXTURE0);
+      if (!this._lastFrameTexture) this._lastFrameTexture = gl.createTexture();
+      if (!this._lastFrameTexture) return;
+      gl.bindTexture(gl.TEXTURE_2D, this._lastFrameTexture);
+      const resized = this._lastFrameTextureWidth !== width || this._lastFrameTextureHeight !== height;
+      if (resized) {
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        // 先清空历史错误，确保后面读到的是本次分配的结果。
+        for (let i = 0; i < 8; i++) {
+          if (gl.getError() === gl.NO_ERROR) break;
         }
-        gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+        const format = gl.getContextAttributes()?.alpha === false ? gl.RGB : gl.RGBA;
+        gl.texImage2D(gl.TEXTURE_2D, 0, format, width, height, 0, format, gl.UNSIGNED_BYTE, null);
+        const allocError = gl.getError();
+        if (allocError !== gl.NO_ERROR) {
+          this._lastFrameFailed = true;
+          this._lastFrameValid = false;
+          this._lastFrameCopyChecked = false;
+          this._lastFrameTextureWidth = 0;
+          this._lastFrameTextureHeight = 0;
+          this._releaseLastFrame();
+          console.warn("[TinyUI] repeatLastFrameDuringInteraction disabled: texture allocation failed", allocError);
+          return;
+        }
+        this._lastFrameTextureWidth = width;
+        this._lastFrameTextureHeight = height;
+        this._lastFrameCopyChecked = false;
+      } else if (!this._lastFrameCopyChecked) {
+        for (let i = 0; i < 8; i++) {
+          if (gl.getError() === gl.NO_ERROR) break;
+        }
+      }
+      gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+      // 仅在纹理首次分配或尺寸变化后的首次复制检查 gl.getError()；
+      // 稳态帧跳过每帧同步 getError，避免移动 GLES 驱动在全屏拷贝后强制管线停顿。
+      if (!this._lastFrameCopyChecked) {
         const error = gl.getError();
         if (error !== gl.NO_ERROR) {
           this._lastFrameFailed = true;
@@ -669,10 +706,21 @@ class TinyUI {
           console.warn("[TinyUI] repeatLastFrameDuringInteraction disabled:", error);
           return;
         }
-        this._lastFrameValid = true;
-      }, false);
-    } finally {
-      this._glSafeDepth--;
+        this._lastFrameCopyChecked = true;
+      }
+      this._lastFrameValid = true;
+    };
+
+    if (this._glSafeDepth === 1) {
+      // 已位于 render() 的 withManagedGLState 内部，直接执行，不重复保存/恢复状态。
+      doCapture();
+    } else {
+      this._glSafeDepth++;
+      try {
+        this.withManagedGLState(doCapture, false);
+      } finally {
+        this._glSafeDepth--;
+      }
     }
   }
 
@@ -700,6 +748,7 @@ class TinyUI {
     this._lastFrameTextureWidth = 0;
     this._lastFrameTextureHeight = 0;
     this._lastFrameValid = false;
+    this._lastFrameCopyChecked = false;
   }
 
   /** 只重画最后一次完成画面；不执行 tick、GL 任务或业务回调。 */
@@ -740,11 +789,11 @@ class TinyUI {
   }
 
   private stashGLState() {
-    this.glState.snapshot();
+    this.glState?.snapshot();
   }
 
   private restoreGLState() {
-    this.glState.restore();
+    this.glState?.restore();
   }
 
   patchRender() {
@@ -955,11 +1004,15 @@ class TinyUI {
       return false;
     }
 
-    // 保存当前 scissor 状态
-    this._scissorStateStack.push({
-      enabled: gl.isEnabled(gl.SCISSOR_TEST),
-      box: gl.getParameter(gl.SCISSOR_BOX),
-    });
+    // 保存当前 scissor 状态（applyRenderState 已复位，纯 JS 栈维护，避免每帧同步 GL 查询）
+    this._scissorStateStack.push(this._currentScissor);
+    this._currentScissor = {
+      enabled: true,
+      x: scissorX,
+      y: scissorY,
+      width: scissorWidth,
+      height: scissorHeight,
+    };
 
     // 启用 scissor
     gl.enable(gl.SCISSOR_TEST);
@@ -971,16 +1024,18 @@ class TinyUI {
   /**
    * 恢复 scissor 状态
    */
-  private _scissorStateStack: Array<{ enabled: boolean; box: Int32Array }> = [];
+  private _scissorStateStack: Array<{ enabled: boolean; x: number; y: number; width: number; height: number }> = [];
+  private _currentScissor = { enabled: false, x: 0, y: 0, width: 0, height: 0 };
 
   private _restoreScissor(): void {
     const gl = this.gl;
     const state = this._scissorStateStack.pop();
     if (!state) return;
+    this._currentScissor = state;
 
     if (state.enabled) {
       gl.enable(gl.SCISSOR_TEST);
-      gl.scissor(state.box[0], state.box[1], state.box[2], state.box[3]);
+      gl.scissor(state.x, state.y, state.width, state.height);
     } else {
       gl.disable(gl.SCISSOR_TEST);
     }

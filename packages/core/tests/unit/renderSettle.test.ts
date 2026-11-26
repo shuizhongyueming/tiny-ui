@@ -64,6 +64,41 @@ describe("createManualRenderSettle", () => {
     expect(h.queue).toHaveLength(0);
   });
 
+  it("快照模式下：连续交互帧内补绘先跑、渲染后跑时，下一宿主帧不得留空洞", () => {
+    const h = harness(vi.fn(), false);
+    // 第 1 帧渲染请求补绘，挂到第 2 帧
+    h.settle.request(3);
+    // 第 2 帧：补绘回调先执行（并续排第 3 帧），随后同帧业务 render 再次 request
+    h.flush();
+    expect(h.draw).toHaveBeenCalledTimes(1);
+    h.settle.request(3);
+    // 第 3 帧：拖动停止，无新业务 render；第 3 帧必须立即补绘，不能跳过留出空帧
+    h.flush();
+    expect(h.draw).toHaveBeenCalledTimes(2);
+    h.flush();
+    expect(h.draw).toHaveBeenCalledTimes(3);
+    h.flush();
+    expect(h.draw).toHaveBeenCalledTimes(4);
+    expect(h.queue).toHaveLength(0);
+  });
+
+  it("快照模式下：同帧业务 render 先于旧补绘回调时，旧回调被跳过且下一帧立即补绘", () => {
+    const h = harness(vi.fn(), false);
+    h.settle.request(2);
+    // 模拟 xyx-vm：当前帧队列已快照出旧回调，cancelAnimationFrame 无法阻止它执行
+    const staleInCurrentFrame = h.queue.shift()!;
+    h.settle.request(2);
+    staleInCurrentFrame.callback();
+    expect(h.draw).not.toHaveBeenCalled();
+
+    // 下一宿主帧立即开始补绘
+    h.flush();
+    expect(h.draw).toHaveBeenCalledTimes(1);
+    h.flush();
+    expect(h.draw).toHaveBeenCalledTimes(2);
+    expect(h.queue).toHaveLength(0);
+  });
+
   it("新请求替换预算，不叠加 RAF", () => {
     const h = harness();
     h.settle.request(4);

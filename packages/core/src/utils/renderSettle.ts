@@ -97,7 +97,15 @@ export function createManualRenderSettle(options: ManualRenderSettleOptions): Ma
       remaining = count;
       armed = false;
       generation += 1;
-      if (frameId === null) schedule();
+      if (!waitForIdle) {
+        // 快照模式：必须取消旧回调并以最新 generation 重新排到下一宿主帧。
+        // 否则若旧回调是在当前帧前半段排入下一帧的（带旧 token），下一帧无新
+        // render 时会因 token !== generation 跳过补绘，留出空帧触发旧缓冲回闪。
+        cancelPending();
+        schedule();
+      } else if (frameId === null) {
+        schedule();
+      }
     },
     cancel: stop,
   };

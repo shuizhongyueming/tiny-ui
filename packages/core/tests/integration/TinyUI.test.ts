@@ -294,7 +294,7 @@ describe('TinyUI Integration', () => {
     tinyUI.destroy();
   });
 
-  it('快照复制失败后永久回退完整绘制', async () => {
+  it('快照首次复制失败后永久回退完整绘制，稳态帧不每帧同步调用 getError', async () => {
     const canvasId = createCanvas(800, 600);
     const canvas = document.getElementById(canvasId) as HTMLCanvasElement;
     const TinyUIClass = (window as any).TinyUI;
@@ -308,12 +308,12 @@ describe('TinyUI Integration', () => {
     const background = tinyUI.createGraphics('snapshot-failure-background');
     background.drawRect(0, 0, 800, 600, '#FFFFFF');
     tinyUI.root.addChild(background);
-    tinyUI.render();
-    expect((tinyUI as any)._lastFrameValid).toBe(true);
 
+    // 首次完整 render：先通过纹理分配检查，再模拟 copyTexSubImage2D 失败。
     const getError = vi.spyOn(gl, 'getError')
-      .mockReturnValueOnce(gl.NO_ERROR)
-      .mockReturnValue(gl.INVALID_OPERATION);
+      .mockReturnValueOnce(gl.NO_ERROR) // drain
+      .mockReturnValueOnce(gl.NO_ERROR) // allocError
+      .mockReturnValue(gl.INVALID_OPERATION); // copyError
     tinyUI.render();
     expect((tinyUI as any)._lastFrameFailed).toBe(true);
     expect((tinyUI as any)._lastFrameValid).toBe(false);
@@ -323,6 +323,44 @@ describe('TinyUI Integration', () => {
     const drawScene = vi.spyOn(tinyUI as any, '_drawScene');
     (tinyUI as any)._drawCompletedScene();
     expect(drawScene).toHaveBeenCalledTimes(1);
+
+    tinyUI.destroy();
+  });
+
+  it('preserveGLState:false 跳过 getVertexAttrib 同步查询，稳态帧不调用 getError', async () => {
+    const canvasId = createCanvas(800, 600);
+    const canvas = document.getElementById(canvasId) as HTMLCanvasElement;
+    const TinyUIClass = (window as any).TinyUI;
+    const tinyUI = new TinyUIClass(canvas, { alpha: false }, 'webgl', {
+      manageCanvasSize: false,
+      manualRenderSettleFrames: 2,
+      repeatLastFrameDuringInteraction: true,
+      preserveGLState: false,
+    }) as TinyUI;
+
+    const gl = (tinyUI as any).gl as WebGLRenderingContext;
+    const background = tinyUI.createGraphics('exclusive-background');
+    background.drawRect(0, 0, 800, 600, '#FFFFFF');
+    tinyUI.root.addChild(background);
+    const marker = tinyUI.createGraphics('exclusive-marker');
+    marker.drawRect(0, 0, 100, 100, '#FF0000');
+    tinyUI.root.addChild(marker);
+
+    // 首帧分配并校验快照
+    tinyUI.render();
+    expect((tinyUI as any)._lastFrameValid).toBe(true);
+
+    // 稳态帧不得调用 getVertexAttrib 或 getError
+    const getVertexAttrib = vi.spyOn(gl, 'getVertexAttrib');
+    const getError = vi.spyOn(gl, 'getError');
+    tinyUI.render();
+    (tinyUI as any)._drawCompletedScene();
+    expect(getVertexAttrib).not.toHaveBeenCalled();
+    expect(getError).not.toHaveBeenCalled();
+
+    const pixel = new Uint8Array(4);
+    gl.readPixels(10, 590, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+    expect(Array.from(pixel)).toEqual([255, 0, 0, 255]);
 
     tinyUI.destroy();
   });
