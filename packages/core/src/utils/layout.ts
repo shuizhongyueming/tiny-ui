@@ -30,6 +30,9 @@ import type { DisplayObject } from "../DisplayObject";
 /** 交叉轴对齐方式。 */
 export type CrossAlign = "start" | "center" | "end" | "baseline";
 
+/** 主轴对齐方式。 */
+export type JustifyContent = "start" | "center" | "end" | "space-between";
+
 export interface RowLayoutOptions {
 
   /** 子节点之间的间距（像素，单位为节点的本地坐标系）。默认 0。 */
@@ -41,6 +44,10 @@ export interface RowLayoutOptions {
   gaps?: number[];
   /** 交叉轴对齐。row 默认 "center"，column 默认 "start"。 */
   align?: CrossAlign;
+  /** 主轴对齐方式。默认 "start"。容器主轴尺寸为 0 或小于内容总宽/高时退化为 "start"。 */
+  justify?: JustifyContent;
+  /** 按子节点设置的主轴伸展系数（默认 0）。剩余主轴尺寸 > 0 时按比例分配。 */
+  grow?: Map<DisplayObject, number> | ((child: DisplayObject) => number);
 }
 
 export interface RowLayoutResult {
@@ -53,6 +60,94 @@ export interface RowLayoutResult {
 /* 布局只读 layoutBounds，**不乘 scale**。
    scaleX/scaleY 是视觉变换（对应 CSS transform），改了不影响布局 ——
    这正是动画不会把排版带偏的原因。要把 Bitmap 显示成目标尺寸请用 setSize()。 */
+
+interface MainAxisPlan {
+  sizes: number[];
+  startOffset: number;
+  extraGap: number;
+  finalMain: number;
+}
+
+function resolveGrowFactor(
+  node: DisplayObject,
+  grow?: Map<DisplayObject, number> | ((child: DisplayObject) => number),
+): number {
+  if (!grow) return 0;
+  const raw = typeof grow === "function" ? grow(node) : grow.get(node);
+  return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : 0;
+}
+
+/** 计算主轴方向上的 grow 尺寸分配、justify 起点偏移与额外间距。 */
+function planMainAxis(
+  baseSizes: number[],
+  nodes: DisplayObject[],
+  containerMain: number,
+  options: RowLayoutOptions,
+): MainAxisPlan {
+  const gap = options.gap ?? 0;
+  const gaps = options.gaps;
+  const justify = options.justify ?? "start";
+
+  let totalGaps = 0;
+  for (let i = 0; i < baseSizes.length - 1; i++) {
+    totalGaps += gaps ? (gaps[i] ?? gap) : gap;
+  }
+
+  let totalBase = 0;
+  for (let i = 0; i < baseSizes.length; i++) {
+    totalBase += baseSizes[i];
+  }
+  const baseContentMain = totalBase + totalGaps;
+
+  const growFactors = nodes.map((node) => resolveGrowFactor(node, options.grow));
+  let totalGrow = 0;
+  for (let i = 0; i < growFactors.length; i++) {
+    totalGrow += growFactors[i];
+  }
+
+  const remainingForGrow = containerMain - baseContentMain;
+  const applyGrow = containerMain > 0 && remainingForGrow > 0 && totalGrow > 0;
+
+  const sizes = baseSizes.map((base, i) =>
+    applyGrow && growFactors[i] > 0
+      ? base + (remainingForGrow * growFactors[i]) / totalGrow
+      : base,
+  );
+
+  let contentMain = totalGaps;
+  for (let i = 0; i < sizes.length; i++) {
+    contentMain += sizes[i];
+  }
+
+  const freeSpace = containerMain - contentMain;
+  const canJustify = containerMain > 0 && freeSpace > 0;
+
+  let startOffset = 0;
+  let extraGap = 0;
+  if (canJustify) {
+    switch (justify) {
+      case "center":
+        startOffset = freeSpace / 2;
+        break;
+      case "end":
+        startOffset = freeSpace;
+        break;
+      case "space-between":
+        if (sizes.length > 1) {
+          extraGap = freeSpace / (sizes.length - 1);
+        }
+        break;
+      case "start":
+      default:
+        break;
+    }
+  }
+
+  const finalMain =
+    applyGrow || (canJustify && justify !== "start") ? containerMain : contentMain;
+
+  return { sizes, startOffset, extraGap, finalMain };
+}
 
 /**
  * 把一组节点水平排成一行，写入 `container` 的 width / height。
@@ -98,7 +193,14 @@ export function layoutRow(
   const rowHeight =
     align === "baseline" ? maxBaseline + belowBaseline : maxHeight;
 
-  let cursor = 0;
+  const plan = planMainAxis(
+    items.map((item) => item.bounds.width),
+    items.map((item) => item.node),
+    container.width,
+    options,
+  );
+
+  let cursor = plan.startOffset;
   for (let i = 0; i < items.length; i++) {
     const { node, bounds } = items[i];
     node.x = cursor - bounds.x + node.pivotX * node.width;
@@ -120,15 +222,13 @@ export function layoutRow(
     }
 
     if (i < items.length - 1) {
-      cursor += bounds.width + (gaps ? gaps[i] ?? gap : gap);
-    } else {
-      cursor += bounds.width;
+      cursor += plan.sizes[i] + (gaps ? gaps[i] ?? gap : gap) + plan.extraGap;
     }
   }
 
-  container._setWidth(cursor);
+  container._setWidth(plan.finalMain);
   container._setHeight(rowHeight);
-  return { width: cursor, height: rowHeight };
+  return { width: plan.finalMain, height: rowHeight };
 }
 
 /**
@@ -159,7 +259,14 @@ export function layoutColumn(
     maxWidth = Math.max(maxWidth, bounds.width);
   }
 
-  let cursor = 0;
+  const plan = planMainAxis(
+    items.map((item) => item.bounds.height),
+    items.map((item) => item.node),
+    container.height,
+    options,
+  );
+
+  let cursor = plan.startOffset;
   for (let i = 0; i < items.length; i++) {
     const { node, bounds } = items[i];
     node.y = cursor - bounds.y + node.pivotY * node.height;
@@ -179,13 +286,11 @@ export function layoutColumn(
     }
 
     if (i < items.length - 1) {
-      cursor += bounds.height + (gaps ? gaps[i] ?? gap : gap);
-    } else {
-      cursor += bounds.height;
+      cursor += plan.sizes[i] + (gaps ? gaps[i] ?? gap : gap) + plan.extraGap;
     }
   }
 
   container._setWidth(maxWidth);
-  container._setHeight(cursor);
-  return { width: maxWidth, height: cursor };
+  container._setHeight(plan.finalMain);
+  return { width: maxWidth, height: plan.finalMain };
 }

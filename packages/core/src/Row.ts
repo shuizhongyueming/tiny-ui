@@ -8,6 +8,6 @@ export class Row extends FlexContainer {
   }
 
   layout(): RowLayoutResult {
-    return layoutRow(this, this.flowChildren, this);
+    return layoutRow(this, this.flowChildren, this.getLayoutOptions());
   }
 }

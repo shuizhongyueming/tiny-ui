@@ -304,11 +304,16 @@ tinyUI.layoutRow(row, [text], { align: 'center' });
 `Row` 和 `Column` 是持有布局参数的 Container 节点：
 
 ```javascript
-const row = tinyUI.createRow('TitleRow', { gap: 8, align: 'center' });
+const row = tinyUI.createRow('TitleRow', { gap: 8, align: 'center', justify: 'space-between' });
+row.width = 320;
 row.addChild(icon);
 row.addChild(label);
+row.setGrow(label, 1);
 row.layout();
 ```
+
+- `justify`: `"start" | "center" | "end" | "space-between"`（默认 `"start"`）。Row 在容器 `width` 内、Column 在容器 `height` 内分配主轴起点与剩余空间；容器主轴尺寸为 `0` 或小于内容总宽/高时自动退化为 `"start"`。
+- `setGrow(child, factor)` / `getGrow(child)` / `options.grow`: 按子节点设置主轴伸展系数（默认 `0`）。当容器主轴尺寸大于基准内容总宽/高（`剩余尺寸 = 容器主轴尺寸 - Σ(基准尺寸 + gap) > 0`）时，合法流式子节点按 `factor` 比例分配剩余主轴尺寸，并参与最终容器主轴尺寸与后续子节点位置计算；剩余尺寸 `<= 0` 时不生效。
 
 `layout()` 是显式操作。修改文本、visible、布局参数或子节点后，需要再次调用。嵌套 Flex 节点先布局内层，再布局外层；本轮不在 render 中自动重排。
 
