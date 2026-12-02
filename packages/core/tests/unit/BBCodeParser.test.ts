@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from "vitest";
-import { BBCodeParser, type ParsedSegment } from "./BBCodeParser";
+import { BBCodeParser, type ParsedSegment } from "../../src/utils/BBCodeParser";
 
 describe("BBCodeParser", () => {
   let parser: BBCodeParser;
