@@ -145,6 +145,47 @@ interface TinyUIOption {
 
 
 
+const TINY_UI_OPTION_KEYS = [
+  "handleTouchEventListening",
+  "glState",
+  "manageCanvasSize",
+  "manualRenderSettleFrames",
+  "repeatLastFrameDuringInteraction",
+  "preserveGLState",
+] as const;
+
+type TinyUIConstructorSecondArg = WebGLContextAttributes & TinyUIOption;
+
+function splitConstructorOptions(
+  secondArg: TinyUIConstructorSecondArg = {},
+  fourthArg: TinyUIOption = {},
+): { contextAttrs: WebGLContextAttributes; option: TinyUIOption } {
+  const contextAttrs: Record<string, unknown> = {};
+  const mergedOption: Record<string, unknown> = {};
+  const optionKeySet = new Set<string>(TINY_UI_OPTION_KEYS);
+
+  for (const [key, value] of Object.entries(secondArg || {})) {
+    if (optionKeySet.has(key)) {
+      if (value !== undefined) {
+        mergedOption[key] = value;
+      }
+    } else {
+      contextAttrs[key] = value;
+    }
+  }
+
+  for (const [key, value] of Object.entries(fourthArg || {})) {
+    if (value !== undefined) {
+      mergedOption[key] = value;
+    }
+  }
+
+  return {
+    contextAttrs: contextAttrs as WebGLContextAttributes,
+    option: mergedOption as TinyUIOption,
+  };
+}
+
 class TinyUI {
   static GLState = GLState;
   /** 水平流式排版（见 utils/layout.ts）。静态形式方便在只有节点的场景里直接调用。 */
@@ -181,6 +222,7 @@ class TinyUI {
   // 状态管理
   private glState: GLState | null = null;
   private _preserveGLState: boolean = true;
+  private _vaoExt: OES_vertex_array_object | null | undefined = undefined;
 
   // 管理器
   shaderManager: ShaderManager;
@@ -249,18 +291,25 @@ class TinyUI {
 
   constructor(
     canvas: HTMLCanvasElement,
-    glContextArrtibutes: WebGLContextAttributes = {},
+    glContextArrtibutes: TinyUIConstructorSecondArg = {},
     contextId: "webgl" | "webgl2" = "webgl",
     option: TinyUIOption = {},
   ) {
     this.canvas = canvas;
 
+    // 兼容两种传参：
+    // 1) new TinyUI(canvas, attrs, contextId, option)（原有 4 参数写法）
+    // 2) new TinyUI(canvas, { manageCanvasSize: false, preserveGLState: true })（第 2 参数直接传 TinyUIOption）
+    const resolved = splitConstructorOptions(glContextArrtibutes, option);
+    const resolvedAttrs = resolved.contextAttrs;
+    const resolvedOption = resolved.option;
+
     // 创建WebGL上下文
-    this.contextOptions = glContextArrtibutes;
+    this.contextOptions = resolvedAttrs;
 
     this.gl = canvas.getContext(
       contextId,
-      glContextArrtibutes,
+      resolvedAttrs,
     ) as WebGLRenderingContext;
 
     // 与引擎共存时，context 可能已经由引擎按另一个版本创建过。
@@ -270,7 +319,7 @@ class TinyUI {
       const fallbackContextId = contextId === "webgl2" ? "webgl" : "webgl2";
       this.gl = canvas.getContext(
         fallbackContextId,
-        glContextArrtibutes,
+        resolvedAttrs,
       ) as unknown as WebGLRenderingContext;
     }
 
@@ -278,10 +327,10 @@ class TinyUI {
       throw new Error("WebGL not supported");
     }
 
-    this._preserveGLState = option.preserveGLState !== false;
+    this._preserveGLState = resolvedOption.preserveGLState !== false;
     if (this._preserveGLState) {
-      if (option.glState) {
-        this.glState = option.glState;
+      if (resolvedOption.glState) {
+        this.glState = resolvedOption.glState;
       } else {
         this.glState = new GLState(this.gl);
       }
@@ -291,43 +340,55 @@ class TinyUI {
     // 初始化管理器
     this.shaderManager = new ShaderManager(this.gl);
     this.textureManager = new TextureManager(this.gl, this);
-    this.eventManager = new EventManager(this, option);
+    this.eventManager = new EventManager(this, resolvedOption);
 
-    // 初始化着色器
-    this.initShaders();
+    // 构造期可能会编译 shader、上传 quadIndexBuffer 并在已渲染过的 3D 画布上预热 Text。
+    // 在 preserveGLState 模式下必须包裹在 stash/unbindVAO/restore 中，防止污染宿主 VAO 与 GL 状态。
+    if (this._preserveGLState) {
+      this.stashGLState();
+      this._unbindVAO();
+    }
+    try {
+      // 初始化着色器
+      this.initShaders();
 
-    // 初始化缓冲区
-    this.initBuffers();
+      // 初始化缓冲区
+      this.initBuffers();
 
-    // 设置基本WebGL状态
-    // 注意：片段着色器已输出预乘 alpha 的颜色，所以 blendFunc 固定为 (ONE, ONE_MINUS_SRC_ALPHA)
-    this.gl.enable(this.gl.BLEND);
-    this.gl.blendFunc(this.gl.ONE, this.gl.ONE_MINUS_SRC_ALPHA);
+      // 设置基本WebGL状态
+      // 注意：片段着色器已输出预乘 alpha 的颜色，所以 blendFunc 固定为 (ONE, ONE_MINUS_SRC_ALPHA)
+      this.gl.enable(this.gl.BLEND);
+      this.gl.blendFunc(this.gl.ONE, this.gl.ONE_MINUS_SRC_ALPHA);
 
-    // 创建根容器
-    this.root = new Container(this, "RootContainer");
-    /* 根容器铺满画布、从左上角起算 —— 这是定位意图，用 pivot。 */
-    this.root.pivotX = 0;
-    this.root.pivotY = 0;
-    // 某些宿主环境（已在 Honor + Laya 共存链路中验证）首个真实 Text
-    // 会出现异常缩放/渲染不稳定。这里提前插入一个屏幕外 Text，
-    // 让文本纹理上传和首个 Text draw 的冷启动成本先被消费掉。
-    // 这不是无意义节点，不要轻易删除；如果要调整，必须先在真机回归。
-    this._installTextRenderWarmup();
+      // 创建根容器
+      this.root = new Container(this, "RootContainer");
+      /* 根容器铺满画布、从左上角起算 —— 这是定位意图，用 pivot。 */
+      this.root.pivotX = 0;
+      this.root.pivotY = 0;
+      // 某些宿主环境（已在 Honor + Laya 共存链路中验证）首个真实 Text
+      // 会出现异常缩放/渲染不稳定。这里提前插入一个屏幕外 Text，
+      // 让文本纹理上传和首个 Text draw 的冷启动成本先被消费掉。
+      // 这不是无意义节点，不要轻易删除；如果要调整，必须先在真机回归。
+      this._installTextRenderWarmup();
 
-    if (option.manageCanvasSize !== false) {
-      const displayWidth = this.canvas.clientWidth * window.devicePixelRatio;
-      const displayHeight = this.canvas.clientHeight * window.devicePixelRatio;
-      this.canvas.width = displayWidth;
-      this.canvas.height = displayHeight;
+      if (resolvedOption.manageCanvasSize !== false) {
+        const displayWidth = this.canvas.clientWidth * window.devicePixelRatio;
+        const displayHeight = this.canvas.clientHeight * window.devicePixelRatio;
+        this.canvas.width = displayWidth;
+        this.canvas.height = displayHeight;
+      }
+
+      // 设置视口尺寸
+      this.updateViewport();
+    } finally {
+      if (this._preserveGLState) {
+        this.restoreGLState();
+      }
     }
 
-    // 设置视口尺寸
-    this.updateViewport();
-
-    const settleFrames = option.manualRenderSettleFrames ?? 0;
-    this._repeatLastFrameDuringInteraction = option.repeatLastFrameDuringInteraction === true;
-    if (this._repeatLastFrameDuringInteraction && option.glState) {
+    const settleFrames = resolvedOption.manualRenderSettleFrames ?? 0;
+    this._repeatLastFrameDuringInteraction = resolvedOption.repeatLastFrameDuringInteraction === true;
+    if (this._repeatLastFrameDuringInteraction && resolvedOption.glState) {
       console.warn("[TinyUI] repeatLastFrameDuringInteraction requires an exclusive canvas");
     }
     this._manualRenderSettleFrames = Number.isFinite(settleFrames) ? Math.max(0, Math.floor(settleFrames)) : 0;
@@ -442,7 +503,24 @@ class TinyUI {
     this.gl.useProgram(this.shaderProgram);
   }
 
+  private _unbindVAO(): void {
+    const gl = this.gl as any;
+    if (typeof gl.bindVertexArray === "function") {
+      gl.bindVertexArray(null);
+    } else {
+      if (this._vaoExt === undefined) {
+        this._vaoExt = gl.getExtension("OES_vertex_array_object") || null;
+      }
+      if (this._vaoExt) {
+        this._vaoExt.bindVertexArrayOES(null);
+      }
+    }
+  }
+
   private initBuffers() {
+    // 先解绑宿主 VAO，防止绑定 ELEMENT_ARRAY_BUFFER 改写宿主当前 VAO 的索引缓冲。
+    this._unbindVAO();
+
     // 创建缓冲区
     this.positionBuffer = this.gl.createBuffer();
     this.texCoordBuffer = this.gl.createBuffer();
@@ -527,7 +605,9 @@ class TinyUI {
         );
       } else {
         gl.disableVertexAttribArray(state.index);
-        gl.vertexAttrib4fv(state.index, state.current);
+        if (state.current) {
+          gl.vertexAttrib4fv(state.index, state.current);
+        }
       }
     }
   }
@@ -548,9 +628,12 @@ class TinyUI {
       return;
     }
 
-    const attribSnapshot = this.snapshotAttribs(this.getManagedAttribIndices());
-
     this.stashGLState();
+    // 必须先解绑宿主 VAO，再快照默认 VAO 的顶点属性指针并执行渲染：
+    // 1) 避免 snapshotAttribs 读到宿主 VAO、restoreAttribs 反向写坏宿主 VAO；
+    // 2) 避免任意 ELEMENT_ARRAY_BUFFER 绑定（如首次上传 Graphics 索引缓冲）污染宿主 VAO。
+    this._unbindVAO();
+    const attribSnapshot = this.snapshotAttribs(this.getManagedAttribIndices());
     try {
       if (runTasks) {
         this._executeTicks();
@@ -558,8 +641,9 @@ class TinyUI {
       }
       renderFn();
     } finally {
-      this.restoreGLState();
+      this._unbindVAO();
       this.restoreAttribs(attribSnapshot);
+      this.restoreGLState();
     }
   }
 
@@ -1059,12 +1143,7 @@ class TinyUI {
        表现为 `GL_INVALID_OPERATION: glDrawElements: Vertex buffer is not big enough`
        （实测 296 次/局，并伴随卡顿）。
        解绑后 attrib 状态落在默认 VAO 上，TinyUI 的 buffer 与指针自成一体。 */
-    if (typeof (gl as any).bindVertexArray === "function") {
-      (gl as any).bindVertexArray(null);
-    } else {
-      const vaoExt = gl.getExtension("OES_vertex_array_object");
-      if (vaoExt) vaoExt.bindVertexArrayOES(null);
-    }
+    this._unbindVAO();
 
     // 位置缓冲区
     gl.bindBuffer(gl.ARRAY_BUFFER, this.positionBuffer);
@@ -1116,12 +1195,7 @@ class TinyUI {
   ) {
     const gl = this.gl;
 
-    if (typeof (gl as any).bindVertexArray === "function") {
-      (gl as any).bindVertexArray(null);
-    } else {
-      const vaoExt = gl.getExtension("OES_vertex_array_object");
-      if (vaoExt) vaoExt.bindVertexArrayOES(null);
-    }
+    this._unbindVAO();
 
     gl.bindBuffer(gl.ARRAY_BUFFER, this.quadPositionBuffer);
     gl.enableVertexAttribArray(this.positionLocation);
@@ -1177,6 +1251,11 @@ class TinyUI {
     texCoords: Float32Array,
   ) {
     const gl = this.gl;
+    // 🚨 必须在首次上传 cached.index (ELEMENT_ARRAY_BUFFER) 之前解绑 VAO！
+    // 在 WebGL2 中 ELEMENT_ARRAY_BUFFER 属于 VAO 状态；若先 bindBuffer 再解绑 VAO，
+    // 会覆盖外部引擎当前 VAO 的索引缓冲，导致该 Graphics 销毁后引擎报 GL_INVALID_OPERATION (1282)。
+    this._unbindVAO();
+
     let cached = this._geometryCache.get(key);
     if (!cached) {
       cached = {
@@ -1197,13 +1276,6 @@ class TinyUI {
       gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
       this._geometryCache.set(key, cached);
       this._geometryBuffers.push(cached);
-    }
-
-    if (typeof (gl as any).bindVertexArray === "function") {
-      (gl as any).bindVertexArray(null);
-    } else {
-      const vaoExt = gl.getExtension("OES_vertex_array_object");
-      if (vaoExt) vaoExt.bindVertexArrayOES(null);
     }
 
     gl.bindBuffer(gl.ARRAY_BUFFER, cached.position);

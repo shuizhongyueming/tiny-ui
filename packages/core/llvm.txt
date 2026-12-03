@@ -125,7 +125,7 @@ tinyUI.createBitmapFromUrl('img.png').then(bitmap => {
 class TinyUI {
   constructor(
     canvas: HTMLCanvasElement,
-    glContextAttributes?: WebGLContextAttributes,
+    glContextAttributes?: WebGLContextAttributes & TinyUIOption,
     contextId?: 'webgl' | 'webgl2',
     option?: TinyUIOption
   );
@@ -179,9 +179,7 @@ class TinyUI {
    generation 重排下一宿主帧，避免交互结束或输入间隙留出空宿主帧。它适用于快速交互期间
    宿主在空闲帧重新呈现旧画面的场景，仍需配合 `manualRenderSettleFrames` 使用；与共享
    canvas 的 `glState` 一起使用会输出警告。
-6. `preserveGLState` 默认 true。与外部 3D 引擎共享画布时必须保持 true；TinyUI 独占
-   画布时可设为 false，跳过 `GLState` 包装与每帧同步 `getVertexAttrib` 快照/恢复，
-   避免移动 GPU 管线停顿。
+6. `preserveGLState` 默认 true。与外部 3D 引擎共享画布时必须保持 true（支持在构造函数第 2 参数或第 4 参数传入 `TinyUIOption`）；构造与 `patchRender()` 内部均会在修改顶点属性或上传索引缓冲前自动解绑并还原宿主 WebGL2 VAO，外部无需手动 `gl.bindVertexArray(null)`。TinyUI 独占画布时可设为 false，跳过 `GLState` 包装与每帧同步 `getVertexAttrib` 快照/恢复，避免移动 GPU 管线停顿。
 
 **常见坑**：
 - WebGL 上下文创建失败会抛出 `Error("WebGL not supported")`

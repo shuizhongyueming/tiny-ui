@@ -187,6 +187,113 @@ test.describe("VAO 状态不被 TinyUI 污染", () => {
     expect(bad, "有帧在交替绘制后状态被污染").toEqual([]);
   });
 
+  test("动态新建并销毁 drawRoundedRect/drawCircle 不污染宿主 VAO 且无 GL 错误", async ({
+    page,
+  }) => {
+    const result = await page.evaluate(() => {
+      const ts = (window as any).testScenario;
+      const gl = ts.gl as WebGL2RenderingContext;
+      const tinyUI = ts.tinyUI;
+
+      // 清空历史错误
+      while (gl.getError() !== gl.NO_ERROR) {}
+
+      // 1. 引擎画完且 VAO 仍绑定着
+      ts.drawEngineOnly();
+      const before = ts.captureState();
+
+      // 2. 动态新建包含 >4 顶点几何体的 Graphics（首次上传会创建并绑定 cached.index）
+      const g = tinyUI.createGraphics("DynamicRoundedTest");
+      g.pivotX = 0;
+      g.pivotY = 0;
+      g.drawRoundedRect(10, 10, 90, 44, 14, "#22cc88");
+      g.drawCircle(140, 32, 18, "#ffcc22");
+      tinyUI.root.addChild(g);
+
+      tinyUI.patchRender();
+      const errAfterFirstDraw = gl.getError();
+      const afterDraw = ts.captureState();
+
+      // 读取圆角矩形中心像素确认真实绘制上屏（非被 WebGL 丢弃）
+      const px = new Uint8Array(4);
+      gl.readPixels(
+        55,
+        (gl.canvas as HTMLCanvasElement).height - 32,
+        1,
+        1,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        px,
+      );
+
+      // 3. 销毁该 Graphics（释放其 cached.index）后再让引擎继续使用原 VAO 绘制
+      g.destroy();
+      tinyUI.patchRender();
+      const errAfterDestroy = gl.getError();
+
+      ts.drawEngineOnly();
+      const errAfterEngineRedraw = gl.getError();
+      const afterEngine = ts.captureState();
+
+      return {
+        errAfterFirstDraw,
+        errAfterDestroy,
+        errAfterEngineRedraw,
+        pixelRGBA: Array.from(px),
+        vaoIntact: afterDraw.vao === before.vao && afterEngine.vao === ts.vao,
+        eabIntact:
+          afterDraw.elementArrayBuffer === ts.indexBuffer &&
+          afterEngine.elementArrayBuffer === ts.indexBuffer,
+      };
+    });
+
+    expect(result.errAfterFirstDraw, "首次绘制圆角矩形/圆形不应产生 GL 错误").toBe(0);
+    expect(result.errAfterDestroy, "销毁 Graphics 后 patchRender 不应产生 GL 错误").toBe(0);
+    expect(
+      result.errAfterEngineRedraw,
+      "销毁 Graphics 后引擎复用原 VAO 重绘不应产生 GL_INVALID_OPERATION (1282)",
+    ).toBe(0);
+    expect(result.vaoIntact, "引擎 VAO 绑定必须保持不变").toBe(true);
+    expect(result.eabIntact, "引擎 VAO 的 ELEMENT_ARRAY_BUFFER 不可被 cached.index 污染").toBe(
+      true,
+    );
+    // #22cc88 -> RGB 约 (34, 204, 136)
+    expect(result.pixelRGBA[1], "圆角矩形应真实绘制到画布而非被丢弃").toBeGreaterThan(150);
+  });
+
+  test("构造函数第 2 参数可直接传入 manageCanvasSize 与 preserveGLState", async ({
+    page,
+  }) => {
+    const result = await page.evaluate(() => {
+      const canvas = document.createElement("canvas");
+      canvas.style.width = "360px";
+      canvas.style.height = "640px";
+      canvas.width = 180;
+      canvas.height = 320;
+      document.body.appendChild(canvas);
+
+      const TinyUI = (window as any).TinyUI;
+      const app = new TinyUI(canvas, {
+        manageCanvasSize: false,
+        preserveGLState: true,
+      });
+      const dims = {
+        width: canvas.width,
+        height: canvas.height,
+        stageWidth: app.stageWidth,
+        stageHeight: app.stageHeight,
+      };
+      app.destroy();
+      canvas.remove();
+      return dims;
+    });
+
+    expect(result.width).toBe(180);
+    expect(result.height).toBe(320);
+    expect(result.stageWidth).toBe(180);
+    expect(result.stageHeight).toBe(320);
+  });
+
   test("两个引擎的画面都在", async ({ page }) => {
     // 冻结循环，避免截到不同帧
     await page.evaluate(() => {

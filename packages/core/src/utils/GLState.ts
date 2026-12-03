@@ -368,7 +368,13 @@ export class GLState {
       if (target === this.gl.ARRAY_BUFFER) {
         this.state.arrayBuffer = buffer;
       }
-      if (target === this.gl.ELEMENT_ARRAY_BUFFER) {
+      // ELEMENT_ARRAY_BUFFER 属于当前绑定的 VAO 状态；仅在默认 VAO（null）下记录，
+      // 避免把某个非空 VAO 的 EBO 误当成默认 VAO 的 EBO 并在 restore 时写回错误对象。
+      if (
+        target === this.gl.ELEMENT_ARRAY_BUFFER &&
+        !this.state.vao &&
+        !this.state.vaoOES
+      ) {
         this.state.elementArrayBuffer = buffer;
       }
     });
@@ -726,18 +732,38 @@ export class GLState {
 
       if (orig.useProgram) orig.useProgram(snapshot.program);
 
+      // 先切回默认 VAO 再恢复全局 ARRAY_BUFFER 与默认 VAO 的 ELEMENT_ARRAY_BUFFER，
+      // 防止当前若仍绑着非空 VAO 时把该 VAO 的 EBO 覆盖掉。
+      if (this.isWebGL2 && orig.bindVertexArray) {
+        orig.bindVertexArray(null);
+      } else if (this.vaoExt && this.orig.bindVertexArrayOES) {
+        this.orig.bindVertexArrayOES(null);
+      }
+
       if (orig.bindBuffer) {
-        orig.bindBuffer(this.gl.ARRAY_BUFFER, snapshot.arrayBuffer);
+        const ab = snapshot.arrayBuffer;
         orig.bindBuffer(
-          this.gl.ELEMENT_ARRAY_BUFFER,
-          snapshot.elementArrayBuffer,
+          this.gl.ARRAY_BUFFER,
+          ab === null || this.gl.isBuffer(ab) ? ab : null,
         );
+        if (!snapshot.vao && !snapshot.vaoOES) {
+          const ebo = snapshot.elementArrayBuffer;
+          orig.bindBuffer(
+            this.gl.ELEMENT_ARRAY_BUFFER,
+            ebo === null || this.gl.isBuffer(ebo) ? ebo : null,
+          );
+        }
       }
 
       if (this.isWebGL2 && orig.bindVertexArray) {
-        orig.bindVertexArray(snapshot.vao);
+        const vao = snapshot.vao;
+        const validVao =
+          vao === null ||
+          typeof (this.gl as any).isVertexArray !== "function" ||
+          (this.gl as any).isVertexArray(vao);
+        orig.bindVertexArray(validVao ? vao : null);
       } else if (this.vaoExt && this.orig.bindVertexArrayOES) {
-        this.orig.bindVertexArrayOES(snapshot.vaoOES);
+        orig.bindVertexArrayOES(snapshot.vaoOES);
       }
 
       if (orig.bindFramebuffer)
