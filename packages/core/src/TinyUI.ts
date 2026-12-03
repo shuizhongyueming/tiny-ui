@@ -24,6 +24,8 @@ type CachedGeometry = {
   position: WebGLBuffer;
   color: WebGLBuffer;
   index: WebGLBuffer;
+  /** 顶点数可能超过 4，不能复用全局 quad 的 texCoord 缓冲。 */
+  texCoord: WebGLBuffer;
   count: number;
 };
 
@@ -1154,6 +1156,7 @@ class TinyUI {
     this.gl.deleteBuffer(cached.position);
     this.gl.deleteBuffer(cached.color);
     this.gl.deleteBuffer(cached.index);
+    this.gl.deleteBuffer(cached.texCoord);
     this._geometryCache.delete(key);
     const index = this._geometryBuffers.indexOf(cached);
     if (index >= 0) this._geometryBuffers.splice(index, 1);
@@ -1171,6 +1174,7 @@ class TinyUI {
     colors: Float32Array,
     indices: Uint16Array,
     alpha: number,
+    texCoords: Float32Array,
   ) {
     const gl = this.gl;
     let cached = this._geometryCache.get(key);
@@ -1179,12 +1183,16 @@ class TinyUI {
         position: gl.createBuffer(),
         color: gl.createBuffer(),
         index: gl.createBuffer(),
+        texCoord: gl.createBuffer(),
         count: indices.length,
       };
       gl.bindBuffer(gl.ARRAY_BUFFER, cached.position);
       gl.bufferData(gl.ARRAY_BUFFER, positions, gl.STATIC_DRAW);
       gl.bindBuffer(gl.ARRAY_BUFFER, cached.color);
       gl.bufferData(gl.ARRAY_BUFFER, colors, gl.STATIC_DRAW);
+      // 圆 / 圆角矩形的顶点数远超 4；只绑 4 顶点缓冲会让 drawElements 越界被丢弃。
+      gl.bindBuffer(gl.ARRAY_BUFFER, cached.texCoord);
+      gl.bufferData(gl.ARRAY_BUFFER, texCoords, gl.STATIC_DRAW);
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, cached.index);
       gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
       this._geometryCache.set(key, cached);
@@ -1203,7 +1211,7 @@ class TinyUI {
     gl.vertexAttribPointer(this.positionLocation, 2, gl.FLOAT, false, 0, 0);
 
     // 纯色图形不使用纹理，但属性仍要指向有效缓冲区。
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.quadTexCoordBuffer);
+    gl.bindBuffer(gl.ARRAY_BUFFER, cached.texCoord);
     gl.enableVertexAttribArray(this.texCoordLocation);
     gl.vertexAttribPointer(this.texCoordLocation, 2, gl.FLOAT, false, 0, 0);
 

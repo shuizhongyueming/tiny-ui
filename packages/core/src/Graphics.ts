@@ -51,6 +51,7 @@ type CachedShape = {
   position: Float32Array;
   color: Float32Array;
   index: Uint16Array;
+  texCoord: Float32Array;
 };
 
 export class Graphics extends DisplayObject {
@@ -419,14 +420,30 @@ export class Graphics extends DisplayObject {
     this.shapeCache = new WeakMap();
   }
 
-  private drawShape(cmd: GraphicsCommand, positions: number[], colors: number[], indices: number[]) {
+  private drawShape(
+    cmd: GraphicsCommand,
+    positions: number[],
+    colors: number[],
+    indices: number[],
+    texCoords: number[],
+  ) {
+    // 顶点数超过 4 的图形不能复用全局 4 顶点 texCoord 缓冲：
+    // 越界读取会让整个 drawElements 被 WebGL 丢弃（圆角矩形和圆整块不显示）。
     const shape = {
       position: new Float32Array(positions),
       color: new Float32Array(colors),
       index: new Uint16Array(indices),
+      texCoord: new Float32Array(texCoords.length ? texCoords : new Array(positions.length).fill(0)),
     };
     this.shapeCache.set(cmd, shape);
-    this.app._drawCachedGeometry(cmd, shape.position, shape.color, shape.index, this.alpha);
+    this.app._drawCachedGeometry(
+      cmd,
+      shape.position,
+      shape.color,
+      shape.index,
+      this.alpha,
+      shape.texCoord,
+    );
   }
 
   render(_matrix: Matrix): void {
@@ -442,7 +459,14 @@ export class Graphics extends DisplayObject {
     for (const cmd of this.commands) {
       const cached = this.shapeCache.get(cmd);
       if (cached) {
-        this.app._drawCachedGeometry(cmd, cached.position, cached.color, cached.index, this.alpha);
+        this.app._drawCachedGeometry(
+          cmd,
+          cached.position,
+          cached.color,
+          cached.index,
+          this.alpha,
+          cached.texCoord,
+        );
         continue;
       }
       if (cmd.type === "rect") {
@@ -487,7 +511,7 @@ export class Graphics extends DisplayObject {
         // 索引 (两个三角形)
         const indices = [0, 1, 2, 0, 2, 3];
 
-        this.drawShape(cmd, positions, colors, indices);
+        this.drawShape(cmd, positions, colors, indices, texCoords);
       } else if (cmd.type === "circle") {
         // 生成圆形顶点
         const segments = 40; // 分段数
@@ -522,7 +546,7 @@ export class Graphics extends DisplayObject {
           }
         }
 
-        this.drawShape(cmd, positions, colors, indices);
+        this.drawShape(cmd, positions, colors, indices, texCoords);
       } else if (cmd.type === "roundedRect") {
         const positions: number[] = [];
         const texCoords: number[] = [];
@@ -677,7 +701,7 @@ export class Graphics extends DisplayObject {
           segments,
         ); // 左下
 
-        this.drawShape(cmd, positions, colors, indices);
+        this.drawShape(cmd, positions, colors, indices, texCoords);
       }
     }
   }
