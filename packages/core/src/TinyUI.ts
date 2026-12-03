@@ -1401,6 +1401,7 @@ class TinyUI {
       gl.deleteBuffer(cached.position);
       gl.deleteBuffer(cached.color);
       gl.deleteBuffer(cached.index);
+      gl.deleteBuffer(cached.texCoord);
     }
     this._geometryBuffers = [];
     this._geometryCache = new WeakMap();
