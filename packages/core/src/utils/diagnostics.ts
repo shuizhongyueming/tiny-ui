@@ -29,7 +29,11 @@ export type DiagnosticCode =
   /** 视口尺寸为 0 时仍在绘制内容，结果什么都画不出来。 */
   | "W_ZERO_VIEWPORT"
   /** 显式尺寸模式下，绘制内容超出了布局盒。 */
-  | "W_CONTENT_OVERFLOW";
+  | "W_CONTENT_OVERFLOW"
+  /** render()/patchRender() 执行期间发生同步嵌套重入绘制。 */
+  | "W_NESTED_RENDER"
+  /** 短时间窗口内频繁出现极短间隔的同帧重复渲染。 */
+  | "W_DOUBLE_RENDER";
 
 let override: boolean | undefined;
 

@@ -19,6 +19,7 @@ import {
 import { GLState } from "./utils/GLState";
 import { layoutRow, layoutColumn, type RowLayoutOptions } from "./utils/layout";
 import { createManualRenderSettle, type ManualRenderSettle } from "./utils/renderSettle";
+import { createRenderFrequencyGuard, type RenderFrequencyGuard } from "./utils/renderGuard";
 
 type CachedGeometry = {
   position: WebGLBuffer;
@@ -270,6 +271,7 @@ class TinyUI {
 
   private _glTasks: Array<() => void> = [];
   private _glSafeDepth: number = 0;
+  private _renderGuard: RenderFrequencyGuard = createRenderFrequencyGuard(this);
   private _textRenderWarmupNode: Text | null = null;
 
   // tick 机制
@@ -685,6 +687,7 @@ class TinyUI {
     this.updateViewport(patch);
 
     this._glSafeDepth++;
+    this._renderGuard.onRenderStart(patch, this._glSafeDepth);
     try {
       this.withManagedGLState(() => {
         this._drawScene(patch);
@@ -700,6 +703,7 @@ class TinyUI {
         }
       });
     } finally {
+      this._renderGuard.onRenderEnd(this._glSafeDepth);
       this._glSafeDepth--;
     }
 
