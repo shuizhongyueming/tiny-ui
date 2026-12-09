@@ -268,10 +268,10 @@ export class Text extends DisplayObject {
   /**
    * 文字 ink 相对节点盒顶边的偏移。
    *
-   * 节点盒高 = `textHeight + 4 + topPadding + borderWidth`，其中 **topPadding 只在顶部**，
-   * 底部只有 2px 留白。所以文字在盒内不是垂直居中的，`anchorY=0.5` 的中心比文字视觉中心
-   * 偏上 `topPadding/2`。做多行堆叠布局时必须用 visualTop / visualHeight 而不是 height，
-   * 否则每叠一行就往下漂 topPadding。
+   * 节点盒高 = `textHeight + 2 + topPadding + bottomPadding + borderWidth`，其中
+   * `topPadding` 与 `bottomPadding` 上下不对称，所以文字在盒内不是垂直居中的，
+   * `anchorY=0.5` 的中心与文字视觉中心有偏差。做多行堆叠或居中布局时请用
+   * `layoutBounds` / `visualTop` / `visualHeight` 而不是 `height`。
    */
   get visualTop(): number {
     return this._visualTop;
@@ -538,6 +538,20 @@ export class Text extends DisplayObject {
       return;
     }
 
+    if (
+      Number.isFinite(this._lineHeight) &&
+      this._lineHeight > 0 &&
+      this._lineHeight < this._fontSize * 0.5
+    ) {
+      warnOnce(
+        this,
+        "W_TEXT_LINE_HEIGHT_RATIO",
+        "lineHeight",
+        `lineHeight=${this._lineHeight} 远小于 fontSize=${this._fontSize}，疑似传入了 CSS 行高倍数`,
+        "Text.lineHeight 单位是像素（0 表示默认 fontSize * 1.2），请传 fontSize * ratio",
+      );
+    }
+
     const result = this._bbcodeEnabled
       ? this.measureBBCode()
       : this.measurePlain();
@@ -693,10 +707,15 @@ export class Text extends DisplayObject {
     // 顶部 padding：保守策略，至少 8px + fontSize 的 30%
     // 配合 textBaseline = "top" 使用，fillText 的 y 即为文本顶部
     const topPadding = Math.max(8, Math.ceil(this._fontSize * 0.3));
+    // 底部 padding：Native Canvas2D 缺少 fontBoundingBox* 时会回退到偏小的
+    // actualBoundingBoxDescent，且 textBaseline = "top" 存在内部上偏移，
+    // 底部留白不足会导致紧凑行高或无下伸部数字底部被 UV 裁切。
+    const bottomPadding = Math.max(4, Math.ceil(this._fontSize * 0.15));
     // 描边以字形路径为中心向内外各扩一半，画布需额外预留 borderWidth
     const halfBorder = this._borderWidth / 2;
     const originalWidth = textWidth + 4 + this._borderWidth;
-    const originalHeight = textHeight + 4 + topPadding + this._borderWidth;
+    const originalHeight =
+      textHeight + 2 + topPadding + bottomPadding + this._borderWidth;
 
     return {
       textureWidth: nextPowerOfTwo(originalWidth),

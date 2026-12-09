@@ -484,3 +484,81 @@ describe('Text 度量在渲染前就可用', () => {
     expect(w3).toBe(w1);
   });
 });
+
+describe('Text 底部保护留白与 lineHeight 倍数诊断', () => {
+  const createMockApp = () =>
+    ({
+      enqueueGLTask: () => {},
+      textureManager: {},
+      gl: {},
+    }) as unknown as TinyUI;
+
+  it('缺少 fontBoundingBox* 且 descent 极小时仍为底部保留 >=4px 保护留白', () => {
+    const text = new Text(createMockApp());
+    text.fontSize = 17.33;
+    const canvas = (text as any).ensureCanvas() as HTMLCanvasElement;
+    const ctx = canvas.getContext('2d')!;
+    const spy = vi.spyOn(ctx, 'measureText').mockReturnValue({
+      width: 30,
+      actualBoundingBoxAscent: 13.33,
+      actualBoundingBoxDescent: 0.67,
+    } as TextMetrics);
+
+    text.lineHeight = 17.33;
+    text.text = '500';
+    spy.mockRestore();
+
+    // visualBottom = visualTop + visualHeight，盒底必须留出至少 4px 防止 Native 裁底
+    expect(text.height - text.visualBottom).toBeGreaterThanOrEqual(4);
+  });
+
+  it('大字号下底部留白随 fontSize 按比例扩展（至少 ceil(fontSize * 0.15)）', () => {
+    const text = new Text(createMockApp());
+    text.fontSize = 40;
+    text.text = '500';
+
+    expect(text.height - text.visualBottom).toBeGreaterThanOrEqual(6);
+  });
+
+  it('误传 CSS 行高倍数（如 1 / 1.2）时触发 W_TEXT_LINE_HEIGHT_RATIO 告警且仅报一次', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const text = new Text(createMockApp(), 'PriceText');
+      text.fontSize = 17.33;
+      text.lineHeight = 1;
+      text.text = '500';
+      text.text = '1,400';
+
+      const hits = warn.mock.calls.filter((args) =>
+        String(args[0]).includes('PriceText#') &&
+        String(args[0]).includes('.lineHeight:') &&
+        String(args[0]).includes('CSS 行高倍数'),
+      );
+      expect(hits).toHaveLength(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('合法像素行高或默认值 0 不触发 W_TEXT_LINE_HEIGHT_RATIO 告警', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const autoText = new Text(createMockApp(), 'AutoLH');
+      autoText.fontSize = 16;
+      autoText.lineHeight = 0;
+      autoText.text = '150';
+
+      const pxText = new Text(createMockApp(), 'PxLH');
+      pxText.fontSize = 16;
+      pxText.lineHeight = 16;
+      pxText.text = '300';
+
+      const hits = warn.mock.calls.filter((args) =>
+        String(args[0]).includes('CSS 行高倍数'),
+      );
+      expect(hits).toHaveLength(0);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
