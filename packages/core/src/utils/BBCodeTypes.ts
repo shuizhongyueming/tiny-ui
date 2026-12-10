@@ -70,6 +70,40 @@ export function createDefaultStyle(
   };
 }
 
+const HEX8_RE = /^#([0-9a-fA-F]{8})$/;
+const HEX4_RE = /^#([0-9a-fA-F]{4})$/;
+
+/**
+ * 规范化 CSS 颜色字符串：把 8 位 `#RRGGBBAA` 与 4 位 `#RGBA` 转为标准 `rgba(r,g,b,a)`。
+ *
+ * vivo / OPPO 等 Native Canvas2D 不支持 CSS Color 4 的带透明通道十六进制语法，
+ * 赋值 `#RRGGBBAA` 会静默回退为纯黑 `#000000`；转为 `rgba()` 在所有浏览器与 Native 宿主上语义一致。
+ */
+export function normalizeCssColor(color: string): string {
+  if (typeof color !== "string") return color;
+  const trimmed = color.trim();
+  if (trimmed.charCodeAt(0) !== 35) return color; // '#'
+  const m8 = HEX8_RE.exec(trimmed);
+  if (m8) {
+    const hex = m8[1];
+    const r = parseInt(hex.slice(0, 2), 16);
+    const g = parseInt(hex.slice(2, 4), 16);
+    const b = parseInt(hex.slice(4, 6), 16);
+    const a = Math.round((parseInt(hex.slice(6, 8), 16) / 255) * 10000) / 10000;
+    return `rgba(${r},${g},${b},${a})`;
+  }
+  const m4 = HEX4_RE.exec(trimmed);
+  if (m4) {
+    const hex = m4[1];
+    const r = parseInt(hex[0] + hex[0], 16);
+    const g = parseInt(hex[1] + hex[1], 16);
+    const b = parseInt(hex[2] + hex[2], 16);
+    const a = Math.round((parseInt(hex[3] + hex[3], 16) / 255) * 10000) / 10000;
+    return `rgba(${r},${g},${b},${a})`;
+  }
+  return color;
+}
+
 export function applyTagToStyle(
   style: TextStyleState,
   tag: BBCodeTag,
@@ -106,7 +140,7 @@ export function applyTagToStyle(
       break;
     case "color":
       if (tag.value) {
-        newStyle.color = tag.value;
+        newStyle.color = normalizeCssColor(tag.value);
       }
       break;
     case "opacity":
@@ -122,7 +156,7 @@ export function applyTagToStyle(
       break;
     case "background":
       if (tag.value) {
-        newStyle.background = tag.value;
+        newStyle.background = normalizeCssColor(tag.value);
       }
       break;
     case "offsetx":
@@ -148,12 +182,12 @@ export function applyTagToStyle(
       break;
     case "outline":
       if (tag.value) {
-        newStyle.outline = tag.value;
+        newStyle.outline = normalizeCssColor(tag.value);
       }
       break;
     case "outlineback":
       if (tag.value) {
-        newStyle.outlineBack = tag.value;
+        newStyle.outlineBack = normalizeCssColor(tag.value);
       }
       break;
     case "lineThickness":
@@ -169,8 +203,8 @@ export function applyTagToStyle(
   return newStyle;
 }
 
-export function buildFontString(style: TextStyleState): string {
+export function buildFontString(style: TextStyleState, scale: number = 1): string {
   const weight = style.bold ? "bold" : "normal";
   const styleStr = style.italic ? "italic" : "normal";
-  return `${styleStr} ${weight} ${style.fontSize}px ${style.fontFamily}`;
+  return `${styleStr} ${weight} ${style.fontSize * scale}px ${style.fontFamily}`;
 }

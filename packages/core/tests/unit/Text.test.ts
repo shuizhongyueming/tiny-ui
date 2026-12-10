@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi } from 'vitest';
-import { Text } from '../../src/Text';
+import { Text, normalizeCssColor } from '../../src/Text';
+import { Container } from '../../src/Container';
+import { Matrix } from '../../src/utils/Matrix';
 import { BBCodeParser } from '../../src/utils/BBCodeParser';
 import type TinyUI from '../../src/TinyUI';
 
@@ -560,5 +562,199 @@ describe('Text 底部保护留白与 lineHeight 倍数诊断', () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe('Text 8位/4位十六进制色规范化（Native Canvas2D 兼容）', () => {
+  const createMockApp = () =>
+    ({
+      enqueueGLTask: () => {},
+      textureManager: {},
+      gl: {},
+    }) as unknown as TinyUI;
+
+  it('normalizeCssColor 将 #RRGGBBAA 和 #RGBA 转为 rgba()，其余颜色保持原样', () => {
+    expect(normalizeCssColor('#221c18cc')).toBe('rgba(34,28,24,0.8)');
+    expect(normalizeCssColor('#00000000')).toBe('rgba(0,0,0,0)');
+    expect(normalizeCssColor('#ffffffFF')).toBe('rgba(255,255,255,1)');
+    expect(normalizeCssColor('#f08c')).toBe('rgba(255,0,136,0.8)');
+    expect(normalizeCssColor('#123456')).toBe('#123456');
+    expect(normalizeCssColor('#abc')).toBe('#abc');
+    expect(normalizeCssColor('rgba(1,2,3,0.5)')).toBe('rgba(1,2,3,0.5)');
+    expect(normalizeCssColor('red')).toBe('red');
+  });
+
+  it('Text.color / borderColor 自动转换 8 位与 4 位 hex', () => {
+    const text = new Text(createMockApp());
+    text.color = '#221c18cc';
+    text.borderColor = '#0008';
+    expect(text.color).toBe('rgba(34,28,24,0.8)');
+    expect(text.borderColor).toBe('rgba(0,0,0,0.5333)');
+
+    text.color = 0x112233;
+    expect(text.color).toBe('#112233');
+  });
+
+  it('BBCode 颜色标签（color / background / outline / outlineback）也会规范化 8 位 hex', () => {
+    const text = new Text(createMockApp());
+    text.bbcodeEnabled = true;
+    text.fontSize = 20;
+    text.text =
+      '[color=#221c18cc][background=#ffffff80][outline=#00000040][outlineback=#ff0000cc]Hi[/outlineback][/outline][/background][/color]';
+
+    const layout = (text as any)._layout;
+    const unit = layout.bbcode.lines[0].units[0];
+    expect(unit.style.color).toBe('rgba(34,28,24,0.8)');
+    expect(unit.style.background).toBe('rgba(255,255,255,0.502)');
+    expect(unit.style.outline).toBe('rgba(0,0,0,0.251)');
+    expect(unit.style.outlineBack).toBe('rgba(255,0,0,0.8)');
+  });
+});
+
+describe('Text 自动高分栅格化（worldScale / Native DPR 预乘兼容）', () => {
+  const createRenderMockApp = (textResolution: 'auto' | number = 'auto') => {
+    const fakeTex = {} as WebGLTexture;
+    return {
+      textResolution,
+      enqueueGLTask: (fn: () => void) => fn(),
+      textureManager: {
+        createCanvasTexture: () => fakeTex,
+        deleteTexture: () => {},
+      },
+      applyShaderUniformState: () => {},
+      _drawTexturedQuad: () => {},
+      gl: {},
+    } as unknown as TinyUI;
+  };
+
+  it('worldScale=1 时保持 1× 栅格化，worldScale>1.35 时首帧直接 2× 栅格化且逻辑尺寸不变', () => {
+    const text1x = new Text(createRenderMockApp());
+    text1x.fontSize = 15;
+    text1x.text = '1,516';
+    const logicalW = text1x.width;
+    const logicalH = text1x.height;
+    const texW = (text1x as any).textureWidth;
+    const texH = (text1x as any).textureHeight;
+
+    text1x.render(new Matrix());
+    expect(text1x.rasterScale).toBe(1);
+    expect((text1x as any).canvas.width).toBe(texW);
+    expect((text1x as any).canvas.height).toBe(texH);
+
+    // 模拟 vivo 1080×2400 下 designRoot.scale = 2.769（dpr=1 预乘）
+    const text2x = new Text(createRenderMockApp());
+    text2x.fontSize = 15;
+    text2x.text = '1,516';
+    const updateSpy = vi.spyOn(text2x, 'updateTexture');
+    const hiMatrix = new Matrix().scale(2.769, 2.769);
+
+    text2x.render(hiMatrix);
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    expect(text2x.rasterScale).toBe(2);
+    expect(text2x.width).toBe(logicalW);
+    expect(text2x.height).toBe(logicalH);
+    expect((text2x as any).canvas.width).toBe(texW * 2);
+    expect((text2x as any).canvas.height).toBe(texH * 2);
+  });
+
+  it('滞回区间防抖：动画轻微缩放不重复重建纹理，超过降档阈值才回落', () => {
+    const text = new Text(createRenderMockApp());
+    text.fontSize = 14;
+    text.text = 'CLAIM';
+    const updateSpy = vi.spyOn(text, 'updateTexture');
+
+    // 2.769 -> 首帧 2×
+    text.render(new Matrix().scale(2.769, 2.769));
+    expect(text.rasterScale).toBe(2);
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+
+    // 按钮按压 / 弹窗动画在 [1.15, 2.769] 内波动不重建
+    text.render(new Matrix().scale(2.3, 2.3));
+    text.render(new Matrix().scale(1.2, 1.2));
+    text.render(new Matrix().scale(0, 0));
+    expect(text.rasterScale).toBe(2);
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+
+    // 低于 1.1 才回落到 1×
+    text.render(new Matrix().scale(1.0, 1.0));
+    expect(text.rasterScale).toBe(1);
+    expect(updateSpy).toHaveBeenCalledTimes(2);
+
+    // 在 1× 下轻微放大到 1.25 不重建
+    text.render(new Matrix().scale(1.25, 1.25));
+    expect(text.rasterScale).toBe(1);
+    expect(updateSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('超宽纹理受 1024px 上限保护回退 1×，后续帧不会陷入重建循环', () => {
+    const text = new Text(createRenderMockApp());
+    text.fontSize = 32;
+    text.text = 'W'.repeat(40);
+    expect((text as any).textureWidth).toBeGreaterThanOrEqual(1024);
+
+    const updateSpy = vi.spyOn(text, 'updateTexture');
+    const hiMatrix = new Matrix().scale(2.769, 2.769);
+
+    text.render(hiMatrix);
+    text.render(hiMatrix);
+    text.render(hiMatrix);
+    expect(text.rasterScale).toBe(1);
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('支持 app.textResolution 与单节点 text.resolution 显式覆写', () => {
+    const app1x = createRenderMockApp(1);
+    const text = new Text(app1x);
+    text.fontSize = 14;
+    text.text = 'FIXED';
+    text.render(new Matrix().scale(3, 3));
+    expect(text.rasterScale).toBe(1);
+
+    // 单节点强制 2×
+    text.resolution = 2;
+    text.render(new Matrix());
+    expect(text.rasterScale).toBe(2);
+    expect((text as any).canvas.width).toBe((text as any).textureWidth * 2);
+
+    // 恢复继承 app.textResolution
+    text.resolution = undefined;
+    expect(text.resolution).toBe(1);
+    text.render(new Matrix().scale(3, 3));
+    expect(text.rasterScale).toBe(1);
+  });
+
+  it('挂载在缩放容器内时，inkBounds 自动按 2× 绘制并把结果除回逻辑坐标', () => {
+    const app = createRenderMockApp('auto');
+    const root = new Container(app, 'DesignRoot');
+    root.scaleX = 2.769;
+    root.scaleY = 2.769;
+
+    const text = new Text(app);
+    text.fontSize = 16;
+    text.text = 'Score';
+    root.addChild(text);
+
+    // 未先调用 render，直接读取 inkBounds 也应沿父链识别 2× 并折回逻辑坐标
+    const bounds = text.inkBounds!;
+    expect(text.rasterScale).toBe(2);
+    expect(bounds).not.toBeNull();
+    expect(bounds.x).toBeGreaterThanOrEqual(0);
+    expect(bounds.y).toBeGreaterThanOrEqual(0);
+    expect(bounds.x + bounds.width).toBeLessThanOrEqual(text.width + 1);
+    expect(bounds.y + bounds.height).toBeLessThanOrEqual(text.height + 1);
+  });
+
+  it('BBCode 文本在 2× 下同样按双倍纹理与字号栅格化', () => {
+    const text = new Text(createRenderMockApp('auto'));
+    text.bbcodeEnabled = true;
+    text.fontSize = 16;
+    text.text = '[color=#221c18cc][b]WIN[/b][/color]';
+    const texW = (text as any).textureWidth;
+    const texH = (text as any).textureHeight;
+
+    text.render(new Matrix().scale(2.5, 2.5));
+    expect(text.rasterScale).toBe(2);
+    expect((text as any).canvas.width).toBe(texW * 2);
+    expect((text as any).canvas.height).toBe(texH * 2);
   });
 });

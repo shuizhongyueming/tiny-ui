@@ -13,7 +13,26 @@ import {
   createDefaultStyle,
   applyTagToStyle,
   buildFontString,
+  normalizeCssColor,
 } from "./utils/BBCodeTypes";
+
+export { normalizeCssColor };
+
+export type TextResolution = "auto" | number;
+
+const MAX_AUTO_RASTER_SCALE = 2;
+const MAX_RASTER_TEXTURE_DIM = 1024;
+/** 自动升/降档滞回阈值，避免按钮按压或弹窗缩放动画期间反复重建纹理。 */
+const AUTO_UPGRADE_THRESHOLD = 1.35;
+const AUTO_DOWNGRADE_THRESHOLD = 1.1;
+
+export function normalizeTextResolution(value?: TextResolution): TextResolution {
+  if (value === undefined || value === "auto") return "auto";
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return Math.min(4, Math.max(1, Math.round(value)));
+  }
+  return "auto";
+}
 
 type FontWeight = "normal" | "bold";
 type TextAlign = "left" | "center" | "right";
@@ -183,6 +202,10 @@ export class Text extends DisplayObject {
   private canvas: HTMLCanvasElement | null = null;
   private _bbcodeEnabled: boolean = false;
   private _canvasPadding: number = 10;
+  private _resolution: TextResolution | undefined = undefined;
+  private _rasterScale: number = 1;
+  private _hasRasterized: boolean = false;
+  private _pendingWorldScale: number | null = null;
   private parser: BBCodeParser = new BBCodeParser();
   private inkBoundsVersion: number = -1;
   private cachedInkBounds: Readonly<{ x: number; y: number; width: number; height: number }> | null = null;
@@ -214,12 +237,14 @@ export class Text extends DisplayObject {
       }
       if (right >= left) {
         /* 顶点使用 0..width/height，UV 使用 width/textureWidth。
-           节点盒的可见部分与 Canvas 纹素是 1:1，不存在拉伸；
+           高倍率栅格化时把画布像素坐标除回 _rasterScale，保持节点逻辑坐标不变；
            右侧和底部的 2 的幂补白不会被采样。 */
+        const scale = this._rasterScale || 1;
         this.cachedInkBounds = Object.freeze({
-          x: left, y: top,
-          width: right - left + 1,
-          height: bottom - top + 1,
+          x: left / scale,
+          y: top / scale,
+          width: (right - left + 1) / scale,
+          height: (bottom - top + 1) / scale,
         });
       }
     } catch {
@@ -347,6 +372,34 @@ export class Text extends DisplayObject {
     return this._canvasPadding;
   }
 
+  /**
+   * 文本离屏光栅化倍率策略。
+   * 未显式设置时继承 `app.textResolution`（默认 `"auto"`，按世界缩放倍率自动在 1×/2× 间切换）。
+   */
+  get resolution(): TextResolution {
+    if (this._resolution !== undefined) return this._resolution;
+    const appRes = (this.app as { textResolution?: TextResolution } | null | undefined)?.textResolution;
+    return appRes !== undefined ? appRes : "auto";
+  }
+
+  set resolution(value: TextResolution | undefined) {
+    const normalized = value === undefined ? undefined : normalizeTextResolution(value);
+    if (this._resolution !== normalized) {
+      this._resolution = normalized;
+      if (this._layout) {
+        // 逻辑布局尺寸不变，只需重绘离屏纹理
+        this._textureNeedsUpdate = true;
+      } else {
+        this.textureNeedsUpdate = true;
+      }
+    }
+  }
+
+  /** 最近一次离屏纹理绘制实际使用的光栅化倍率（如 1 或 2）。 */
+  get rasterScale(): number {
+    return this._rasterScale;
+  }
+
   // Setters
   set text(text: string) {
     if (this._text !== text) {
@@ -362,8 +415,8 @@ export class Text extends DisplayObject {
       return `#${color.toString(16).padStart(6, "0")}`;
     }
 
-    // 如果已经是字符串格式，直接返回
-    return color;
+    // 规范化 #RRGGBBAA / #RGBA 为标准 rgba()，兼容 vivo / OPPO 等 Native Canvas2D
+    return normalizeCssColor(color);
   }
 
   // 修改 set color 方法
@@ -488,6 +541,8 @@ export class Text extends DisplayObject {
       this.textureNeedsUpdate = false;
       this.previousText = "";
       this.textureUploadPending = false;
+      this._rasterScale = 1;
+      this._hasRasterized = false;
       this.textureUpdateGen++;
       return;
     }
@@ -501,12 +556,71 @@ export class Text extends DisplayObject {
        measureLayout），这里只是兜底：万一有人绕过 setter 改字段，
        或者构造期间就调了 updateTexture。 */
     if (!this._layout) this.measureLayout();
+    if (!this._layout) return;
+
+    const scale = this._computeTargetRasterScale(
+      this._layout,
+      this._pendingWorldScale !== null ? this._pendingWorldScale : undefined,
+    );
 
     if (this._bbcodeEnabled) {
-      this.updateTextureBBCode();
+      this.updateTextureBBCode(scale);
     } else {
-      this.updateTexturePlain();
+      this.updateTexturePlain(scale);
     }
+  }
+
+  /** 未经 render(matrix) 时，沿父链估算当前节点相对帧缓冲的世界缩放倍率。 */
+  private _estimateWorldScale(): number {
+    let sx = Math.abs(this.scaleX);
+    let sy = Math.abs(this.scaleY);
+    let node = this.parent;
+    while (node) {
+      sx *= Math.abs(node.scaleX);
+      sy *= Math.abs(node.scaleY);
+      node = node.parent;
+    }
+    return sx > sy ? sx : sy;
+  }
+
+  /**
+   * 计算本次离屏绘制的目标光栅化倍率：
+   * - 显式数字倍率：按指定倍率并受最大纹理边长保护；
+   * - `"auto"`：按世界缩放倍率 + 滞回阈值在 1× 与 2× 间自动切换。
+   */
+  private _computeTargetRasterScale(
+    layout: TextLayoutResult,
+    worldScale?: number,
+  ): number {
+    const mode = this.resolution;
+    let desired: number;
+
+    if (typeof mode === "number") {
+      desired = Math.min(4, Math.max(1, Math.round(mode)));
+    } else {
+      const ws = worldScale !== undefined ? worldScale : this._estimateWorldScale();
+      if (!(ws > 0)) {
+        desired = this._hasRasterized ? this._rasterScale : 1;
+      } else if (!this._hasRasterized) {
+        desired = ws > AUTO_UPGRADE_THRESHOLD ? MAX_AUTO_RASTER_SCALE : 1;
+      } else if (
+        this._rasterScale < MAX_AUTO_RASTER_SCALE &&
+        ws > AUTO_UPGRADE_THRESHOLD
+      ) {
+        desired = MAX_AUTO_RASTER_SCALE;
+      } else if (this._rasterScale > 1 && ws < AUTO_DOWNGRADE_THRESHOLD) {
+        desired = 1;
+      } else {
+        desired = this._rasterScale;
+      }
+    }
+
+    const maxDim = Math.max(layout.textureWidth || 1, layout.textureHeight || 1);
+    let scale = desired;
+    while (scale > 1 && maxDim * scale > MAX_RASTER_TEXTURE_DIM) {
+      scale--;
+    }
+    return scale;
   }
 
   /** 取（必要时创建）离屏 2D canvas。度量与绘制共用同一个。 */
@@ -866,7 +980,7 @@ export class Text extends DisplayObject {
     };
   }
 
-  private updateTexturePlain(): void {
+  private updateTexturePlain(scale: number = 1): void {
     const layout = this._layout;
     if (!layout || !layout.plain) return;
 
@@ -880,14 +994,19 @@ export class Text extends DisplayObject {
     const { lines, topPadding, lineHeight, halfBorder } = layout.plain;
     const originalWidth = layout.width;
 
-    canvas.width = layout.textureWidth;
-    canvas.height = layout.textureHeight;
+    canvas.width = layout.textureWidth * scale;
+    canvas.height = layout.textureHeight * scale;
+    this._rasterScale = scale;
+    this._hasRasterized = true;
 
-    canvas.height = this.textureHeight;
-
+    if (typeof ctx.setTransform === "function") {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+    }
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    applyFont(ctx, this._fontWeight, this._fontStyle, this._fontSize, this._fontFamily);
-    applyLetterSpacing(ctx, this._letterSpacing);
+    // 直接按 scale 倍字号与坐标栅格化，确保 Native Canvas2D 调用系统字体光栅化器输出高清字形，
+    // 同时保持逻辑 width/height 与 UV 比例 (width / textureWidth) 完全不变。
+    applyFont(ctx, this._fontWeight, this._fontStyle, this._fontSize * scale, this._fontFamily);
+    applyLetterSpacing(ctx, this._letterSpacing * scale);
     ctx.textBaseline = "top";
     ctx.fillStyle = this._color;
     ctx.textAlign = this._align;
@@ -900,7 +1019,7 @@ export class Text extends DisplayObject {
     }
 
     if (this._borderWidth > 0) {
-      ctx.lineWidth = this._borderWidth;
+      ctx.lineWidth = this._borderWidth * scale;
       ctx.strokeStyle = this._borderColor;
       // round 连接避免 miter 在字形尖角处炸刺
       ctx.lineJoin = "round";
@@ -909,16 +1028,15 @@ export class Text extends DisplayObject {
     for (let i = 0; i < lines.length; i++) {
       const y = topPadding + 2 + halfBorder + i * lineHeight;
       if (this._borderWidth > 0) {
-        ctx.strokeText(lines[i], x, y);
+        ctx.strokeText(lines[i], x * scale, y * scale);
       }
-      ctx.fillText(lines[i], x, y);
+      ctx.fillText(lines[i], x * scale, y * scale);
     }
-
 
     this.commitTexture(canvas);
   }
 
-  private updateTextureBBCode(): void {
+  private updateTextureBBCode(scale: number = 1): void {
     const layout = this._layout;
     if (!layout || !layout.bbcode) return;
 
@@ -929,13 +1047,18 @@ export class Text extends DisplayObject {
       return;
     }
 
-    canvas.width = layout.textureWidth;
-    canvas.height = layout.textureHeight;
+    canvas.width = layout.textureWidth * scale;
+    canvas.height = layout.textureHeight * scale;
+    this._rasterScale = scale;
+    this._hasRasterized = true;
 
+    if (typeof ctx.setTransform === "function") {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+    }
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
     // Render layers
-    this.renderBBCodeLayers(ctx, layout.bbcode.lines);
+    this.renderBBCodeLayers(ctx, layout.bbcode.lines, scale);
 
     this.commitTexture(canvas);
   }
@@ -1225,12 +1348,13 @@ export class Text extends DisplayObject {
   private renderBBCodeLayers(
     ctx: CanvasRenderingContext2D,
     lines: LineInfo[],
+    scale: number = 1,
   ): void {
     // Layer 0: outlineback
     for (const line of lines) {
       for (const unit of line.units) {
         if (unit.style.outlineBack && unit.style.visible) {
-          this.renderOutlineBack(ctx, unit);
+          this.renderOutlineBack(ctx, unit, scale);
         }
       }
     }
@@ -1240,7 +1364,12 @@ export class Text extends DisplayObject {
       for (const unit of line.units) {
         if (unit.style.background && unit.style.visible) {
           ctx.fillStyle = unit.style.background;
-          ctx.fillRect(unit.x, unit.y, unit.width, unit.height);
+          ctx.fillRect(
+            unit.x * scale,
+            unit.y * scale,
+            unit.width * scale,
+            unit.height * scale,
+          );
         }
       }
     }
@@ -1249,7 +1378,7 @@ export class Text extends DisplayObject {
     for (const line of lines) {
       for (const unit of line.units) {
         if (unit.style.stroke && unit.style.visible) {
-          this.renderStrokedText(ctx, unit);
+          this.renderStrokedText(ctx, unit, scale);
         }
       }
     }
@@ -1266,6 +1395,7 @@ export class Text extends DisplayObject {
             unit,
             unit.style.outline,
             unit.style.lineThickness * unit.style.fontSize,
+            scale,
           );
         } else if (unit.style.borderWidth && unit.style.borderColor) {
           this.renderOutlinedText(
@@ -1273,6 +1403,7 @@ export class Text extends DisplayObject {
             unit,
             unit.style.borderColor,
             unit.style.borderWidth,
+            scale,
           );
         }
       }
@@ -1282,15 +1413,15 @@ export class Text extends DisplayObject {
     for (const line of lines) {
       for (const unit of line.units) {
         if (!unit.style.stroke && unit.style.visible) {
-          this.renderFilledText(ctx, unit);
+          this.renderFilledText(ctx, unit, scale);
         }
 
         if (unit.style.underline && unit.style.visible) {
-          this.renderUnderline(ctx, unit);
+          this.renderUnderline(ctx, unit, scale);
         }
 
         if (unit.style.strikethrough && unit.style.visible) {
-          this.renderStrikethrough(ctx, unit);
+          this.renderStrikethrough(ctx, unit, scale);
         }
       }
     }
@@ -1299,18 +1430,19 @@ export class Text extends DisplayObject {
   private renderOutlineBack(
     ctx: CanvasRenderingContext2D,
     unit: RenderUnit,
+    scale: number = 1,
   ): void {
     if (!unit.style.outlineBack) return;
 
-    ctx.font = buildFontString(unit.style);
+    ctx.font = buildFontString(unit.style, scale);
     ctx.textBaseline = "alphabetic";
-    ctx.lineWidth = unit.style.lineThickness * unit.style.fontSize;
+    ctx.lineWidth = unit.style.lineThickness * unit.style.fontSize * scale;
     ctx.strokeStyle = unit.style.outlineBack;
     ctx.lineJoin = "round";
     ctx.globalAlpha = unit.style.opacity / 100;
 
-    const x = unit.x + unit.style.offsetX;
-    const y = unit.y + unit.ascent + unit.style.offsetY;
+    const x = (unit.x + unit.style.offsetX) * scale;
+    const y = (unit.y + unit.ascent + unit.style.offsetY) * scale;
 
     ctx.strokeText(unit.text, x, y);
 
@@ -1320,16 +1452,17 @@ export class Text extends DisplayObject {
   private renderStrokedText(
     ctx: CanvasRenderingContext2D,
     unit: RenderUnit,
+    scale: number = 1,
   ): void {
-    ctx.font = buildFontString(unit.style);
+    ctx.font = buildFontString(unit.style, scale);
     ctx.textBaseline = "alphabetic";
-    ctx.lineWidth = unit.style.lineThickness * unit.style.fontSize;
+    ctx.lineWidth = unit.style.lineThickness * unit.style.fontSize * scale;
     ctx.strokeStyle = unit.style.color;
     ctx.lineJoin = "round";
     ctx.globalAlpha = unit.style.opacity / 100;
 
-    const x = unit.x + unit.style.offsetX;
-    const y = unit.y + unit.ascent + unit.style.offsetY;
+    const x = (unit.x + unit.style.offsetX) * scale;
+    const y = (unit.y + unit.ascent + unit.style.offsetY) * scale;
 
     ctx.strokeText(unit.text, x, y);
 
@@ -1341,17 +1474,18 @@ export class Text extends DisplayObject {
     unit: RenderUnit,
     outlineColor: string,
     lineWidth: number,
+    scale: number = 1,
   ): void {
-    ctx.font = buildFontString(unit.style);
+    ctx.font = buildFontString(unit.style, scale);
     ctx.textBaseline = "alphabetic";
-    ctx.lineWidth = lineWidth;
+    ctx.lineWidth = lineWidth * scale;
     ctx.strokeStyle = outlineColor;
     // round 连接避免 miter 在字形尖角（W/A/M/V 等）处炸刺冲出画布
     ctx.lineJoin = "round";
     ctx.globalAlpha = unit.style.opacity / 100;
 
-    const x = unit.x + unit.style.offsetX;
-    const y = unit.y + unit.ascent + unit.style.offsetY;
+    const x = (unit.x + unit.style.offsetX) * scale;
+    const y = (unit.y + unit.ascent + unit.style.offsetY) * scale;
 
     ctx.strokeText(unit.text, x, y);
 
@@ -1361,14 +1495,15 @@ export class Text extends DisplayObject {
   private renderFilledText(
     ctx: CanvasRenderingContext2D,
     unit: RenderUnit,
+    scale: number = 1,
   ): void {
-    ctx.font = buildFontString(unit.style);
+    ctx.font = buildFontString(unit.style, scale);
     ctx.textBaseline = "alphabetic";
     ctx.fillStyle = unit.style.color;
     ctx.globalAlpha = unit.style.opacity / 100;
 
-    const x = unit.x + unit.style.offsetX;
-    const y = unit.y + unit.ascent + unit.style.offsetY;
+    const x = (unit.x + unit.style.offsetX) * scale;
+    const y = (unit.y + unit.ascent + unit.style.offsetY) * scale;
 
     ctx.fillText(unit.text, x, y);
 
@@ -1378,19 +1513,20 @@ export class Text extends DisplayObject {
   private renderUnderline(
     ctx: CanvasRenderingContext2D,
     unit: RenderUnit,
+    scale: number = 1,
   ): void {
     const thickness = unit.style.lineThickness * unit.style.fontSize;
     const y = unit.y + unit.ascent + thickness;
 
     ctx.strokeStyle = unit.style.color;
-    ctx.lineWidth = thickness;
+    ctx.lineWidth = thickness * scale;
     ctx.globalAlpha = unit.style.opacity / 100;
 
     ctx.beginPath();
-    ctx.moveTo(unit.x + unit.style.offsetX, y + unit.style.offsetY);
+    ctx.moveTo((unit.x + unit.style.offsetX) * scale, (y + unit.style.offsetY) * scale);
     ctx.lineTo(
-      unit.x + unit.width + unit.style.offsetX,
-      y + unit.style.offsetY,
+      (unit.x + unit.width + unit.style.offsetX) * scale,
+      (y + unit.style.offsetY) * scale,
     );
     ctx.stroke();
 
@@ -1400,19 +1536,20 @@ export class Text extends DisplayObject {
   private renderStrikethrough(
     ctx: CanvasRenderingContext2D,
     unit: RenderUnit,
+    scale: number = 1,
   ): void {
     const thickness = unit.style.lineThickness * unit.style.fontSize;
     const y = unit.y + unit.ascent * 0.6;
 
     ctx.strokeStyle = unit.style.color;
-    ctx.lineWidth = thickness;
+    ctx.lineWidth = thickness * scale;
     ctx.globalAlpha = unit.style.opacity / 100;
 
     ctx.beginPath();
-    ctx.moveTo(unit.x + unit.style.offsetX, y + unit.style.offsetY);
+    ctx.moveTo((unit.x + unit.style.offsetX) * scale, (y + unit.style.offsetY) * scale);
     ctx.lineTo(
-      unit.x + unit.width + unit.style.offsetX,
-      y + unit.style.offsetY,
+      (unit.x + unit.width + unit.style.offsetX) * scale,
+      (y + unit.style.offsetY) * scale,
     );
     ctx.stroke();
 
@@ -1443,9 +1580,27 @@ export class Text extends DisplayObject {
     // 或上一个 program 的 uniform 状态，表现为首个文本缩放异常。
     this.app.applyShaderUniformState(matrix);
 
-    // 如果文本纹理不存在或文本内容变化，重新生成纹理
+    // 按世界变换矩阵相对帧缓冲的实际缩放倍率决定光栅化倍率（兼容 Native DPR 预乘与 Web Retina）
+    const scaleX = Math.sqrt(matrix.a * matrix.a + matrix.b * matrix.b);
+    const scaleY = Math.sqrt(matrix.c * matrix.c + matrix.d * matrix.d);
+    const worldScale = scaleX > scaleY ? scaleX : scaleY;
+
+    if (!this.textureNeedsUpdate && this._layout) {
+      const targetScale = this._computeTargetRasterScale(this._layout, worldScale);
+      if (targetScale !== this._rasterScale) {
+        // 逻辑布局尺寸未变，仅标记离屏纹理需要按新倍率重绘
+        this._textureNeedsUpdate = true;
+      }
+    }
+
+    // 如果文本纹理不存在、内容变化或光栅化倍率需要切换，重新生成纹理
     if (this.textureNeedsUpdate) {
-      this.updateTexture();
+      this._pendingWorldScale = worldScale;
+      try {
+        this.updateTexture();
+      } finally {
+        this._pendingWorldScale = null;
+      }
     }
 
     // 如果纹理未就绪（首次渲染 upload 排队中，或在 safe section 外），跳过渲染

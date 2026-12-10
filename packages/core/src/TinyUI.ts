@@ -1,5 +1,5 @@
 import { Bitmap } from "./Bitmap";
-import { Text } from "./Text";
+import { Text, normalizeTextResolution, type TextResolution } from "./Text";
 import { Container } from "./Container";
 import { Row } from "./Row";
 import { Column } from "./Column";
@@ -142,6 +142,13 @@ interface TinyUIOption {
    * 跳过 GLState 包装与每帧 24 次同步 `getVertexAttrib` 查询，避免移动 GPU 管线停顿。
    */
   preserveGLState?: boolean;
+  /**
+   * 文本离屏光栅化倍率策略。默认 `"auto"`：
+   * 按 Text 渲染时相对帧缓冲的世界缩放倍率自动在 1×/2× 间切换，
+   * 自动兼容 Native 预乘 DPR（devicePixelRatio === 1）及 Web Retina；
+   * 传入正整数（如 1 / 2）可强制固定倍率。
+   */
+  textResolution?: TextResolution;
 }
 
 
@@ -153,6 +160,7 @@ const TINY_UI_OPTION_KEYS = [
   "manualRenderSettleFrames",
   "repeatLastFrameDuringInteraction",
   "preserveGLState",
+  "textResolution",
 ] as const;
 
 type TinyUIConstructorSecondArg = WebGLContextAttributes & TinyUIOption;
@@ -290,6 +298,15 @@ class TinyUI {
   private _lastFrameFailed = false;
   private _lastFrameCopyChecked = false;
   private _maxTextureSize = 0;
+  private _textResolution: TextResolution = "auto";
+
+  get textResolution(): TextResolution {
+    return this._textResolution;
+  }
+
+  set textResolution(value: TextResolution) {
+    this._textResolution = normalizeTextResolution(value);
+  }
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -330,6 +347,7 @@ class TinyUI {
     }
 
     this._preserveGLState = resolvedOption.preserveGLState !== false;
+    this._textResolution = normalizeTextResolution(resolvedOption.textResolution);
     if (this._preserveGLState) {
       if (resolvedOption.glState) {
         this.glState = resolvedOption.glState;
